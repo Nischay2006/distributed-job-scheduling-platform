@@ -1,0 +1,172 @@
+# REST API Design & Contracts
+
+**Document Status:** Day 3 Baseline  
+**Base Prefix:** `/api/v1` (plus root-level Kubernetes-style probe routes `/health`, `/healthz`, `/readyz`)  
+**Aligned With:** `docs/requirements.md`, `docs/architecture/LLD.md`, `docs/architecture/database-design.md`
+
+---
+
+## 1. Conventions
+
+- **Content Type:** `application/json`
+- **Authentication:** `Authorization: Bearer <jwt>` for all protected routes.
+- **Correlation / Request ID:** Client may pass `X-Request-Id` / `X-Correlation-Id`; server generates UUIDs if omitted and echoes `X-Request-Id` in responses.
+- **Idempotency:** Job creation accepts optional `Idempotency-Key` header (or `idempotencyKey` body field; header takes precedence).
+- **Timestamps:** ISO-8601 UTC strings (e.g., `2026-12-30T10:30:00.000Z`).
+- **Standard Error Response:**
+  ```json
+  {
+    "error": {
+      "code": "STRING_ERROR_CODE",
+      "message": "Human-readable safe summary",
+      "details": [],
+      "requestId": "uuid"
+    }
+  }
+  ```
+
+---
+
+## 2. Implemented Day 3 Endpoints
+
+### 2.1 Health & Readiness
+
+| Method | Path | Auth | Success | Description |
+|---|---|---|---|---|
+| `GET` | `/health` | Public | `200` | Liveness check (process is running; no DB call). |
+| `GET` | `/healthz` | Public | `200` | Alias for `/health` (Kubernetes liveness probe convention). |
+| `GET` | `/api/v1/health` | Public | `200` | Versioned alias for `/health`. |
+| `GET` | `/readyz` | Public | `200` / `503` | Readiness check verifying PostgreSQL connectivity (`SELECT 1`). |
+
+Example `GET /health` → `200 OK`:
+```json
+{
+  "status": "ok",
+  "service": "job-scheduler-api",
+  "environment": "development",
+  "timestamp": "2026-12-29T17:20:00.000Z",
+  "uptimeSeconds": 12.4
+}
+```
+
+### 2.2 Authentication (`/api/v1/auth`)
+
+| Method | Path | Auth | Status Codes | Description |
+|---|---|---|---|---|
+| `POST` | `/api/v1/auth/register` | Public | `201`, `400`, `409` | Register a new `USER` account and return JWT + user profile. |
+| `POST` | `/api/v1/auth/login` | Public | `200`, `400`, `401`, `403` | Authenticate email/password and return JWT + user profile. |
+| `GET` | `/api/v1/auth/me` | `USER` / `ADMIN` | `200`, `401` | Fetch the currently authenticated user's profile. |
+
+`POST /api/v1/auth/register` request:
+```json
+{
+  "email": "alice@example.com",
+  "password": "StrongPassword123!",
+  "fullName": "Alice Developer"
+}
+```
+Response (`201 Created`):
+```json
+{
+  "token": "<jwt>",
+  "user": {
+    "id": "uuid",
+    "email": "alice@example.com",
+    "fullName": "Alice Developer",
+    "role": "USER",
+    "isActive": true,
+    "createdAt": "2026-12-29T17:20:00.000Z"
+  }
+}
+```
+*(Note: Self-registration always assigns `role: "USER"`; clients cannot escalate to `ADMIN` via the request body.)*
+
+### 2.3 Jobs (`/api/v1/jobs`)
+
+All job routes require `Authorization: Bearer <jwt>`. `USER` sees/mutates **only their own jobs**; `ADMIN` can inspect/cancel across all users.
+
+| Method | Path | Auth | Status Codes | Description |
+|---|---|---|---|---|
+| `POST` | `/api/v1/jobs` | `USER` / `ADMIN` | `201`, `200` (idempotent replay), `400`, `401` | Create an `IMMEDIATE` or `DELAYED` job (`status: SCHEDULED`). |
+| `GET` | `/api/v1/jobs` | `USER` / `ADMIN` | `200`, `400`, `401` | List jobs with filtering (`status`, `jobType`), sorting, and pagination (`page`, `limit`). |
+| `GET` | `/api/v1/jobs/:id` | `USER` (own) / `ADMIN` | `200`, `400`, `401`, `404` | Retrieve job details including chronological `attempts` history. |
+| `POST` | `/api/v1/jobs/:id/cancel` | `USER` (own) / `ADMIN` | `200`, `400`, `401`, `404`, `409` | Cancel eligible job (`CREATED`, `SCHEDULED`, `QUEUED`, `RETRYING`) or flag cooperative cancel on `RUNNING`. |
+
+`POST /api/v1/jobs` request:
+```json
+{
+  "jobType": "email.send",
+  "payload": { "to": "bob@example.com", "template": "welcome" },
+  "scheduleType": "DELAYED",
+  "scheduledAt": "2026-12-30T10:00:00.000Z",
+  "priority": 1,
+  "maxAttempts": 3,
+  "timeoutSeconds": 30,
+  "idempotencyKey": "welcome-bob-001"
+}
+```
+Validation rules:
+- `jobType`: non-empty string (`1–100` chars), alphanumeric + `.`, `_`, `-`.
+- `payload`: JSON object (`≤ 64 KB` serialized).
+- `scheduleType`: `IMMEDIATE` or `DELAYED` *(Day 4/5 enables recurring schedule creation endpoint; `RECURRING` enum exists in DB)*.
+- `scheduledAt`: required ISO-8601 future timestamp when `scheduleType === "DELAYED"`; omitted (defaults to `now()`) when `IMMEDIATE`.
+- `maxAttempts`: integer `1–10` (default `3`).
+- `timeoutSeconds`: integer `1–300` (default `30`).
+- `idempotencyKey`: optional string `1–128` chars (also accepted via `Idempotency-Key` header).
+
+Response (`201 Created`, or `200 OK` if duplicate `idempotencyKey` for the same user already exists):
+```json
+{
+  "job": {
+    "id": "uuid",
+    "userId": "uuid",
+    "scheduleId": null,
+    "jobType": "email.send",
+    "payload": { "to": "bob@example.com", "template": "welcome" },
+    "status": "SCHEDULED",
+    "scheduleType": "DELAYED",
+    "priority": 1,
+    "idempotencyKey": "welcome-bob-001",
+    "correlationId": "uuid",
+    "scheduledAt": "2026-12-30T10:00:00.000Z",
+    "nextRunAt": "2026-12-30T10:00:00.000Z",
+    "attemptCount": 0,
+    "maxAttempts": 3,
+    "timeoutSeconds": 30,
+    "cancelRequested": false,
+    "createdAt": "2026-12-29T17:20:00.000Z",
+    "updatedAt": "2026-12-29T17:20:00.000Z"
+  },
+  "idempotentReplay": false
+}
+```
+
+`GET /api/v1/jobs?status=SCHEDULED&jobType=email.send&page=1&limit=20` response (`200 OK`):
+```json
+{
+  "data": [],
+  "pagination": {
+    "page": 1,
+    "limit": 20,
+    "total": 0,
+    "totalPages": 0
+  }
+}
+```
+
+`POST /api/v1/jobs/:id/cancel` response (`200 OK`):
+- If job was `CREATED`/`SCHEDULED`/`QUEUED`/`RETRYING`: transitioned atomically to `CANCELLED`, returns `{ job, cooperativeCancellation: false }`.
+- If job was `RUNNING`: sets `cancelRequested = true`, returns `{ job, cooperativeCancellation: true }`.
+- If job was `COMPLETED`/`CANCELLED`/`FAILED`/`DEAD_LETTERED`: returns `409 Conflict` (`INVALID_STATE_TRANSITION`).
+
+---
+
+## 3. Planned Future Endpoints (Days 4–7)
+
+| Planned Day | Endpoint | Purpose |
+|---|---|---|
+| Day 4 | `POST /api/v1/schedules`, `GET /api/v1/schedules`, `POST /api/v1/schedules/:id/pause`, `/resume` | Manage recurring cron/interval schedules |
+| Day 5 | `POST /api/v1/jobs/:id/retry` | Audited manual retry / DLQ replay |
+| Day 5 | `GET /api/v1/admin/workers`, `GET /api/v1/admin/analytics`, `GET /api/v1/admin/dlq` | `ADMIN` fleet, metrics, and DLQ inspection |
+| Day 5 | `PATCH /api/v1/admin/users/:id/role`, `/status` | `ADMIN` user management |
+| Day 7 | `GET /metrics`, `GET /api/v1/docs` | Prometheus scrape endpoint & Swagger/OpenAPI UI |

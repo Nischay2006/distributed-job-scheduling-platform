@@ -1,0 +1,158 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  USER
+  ADMIN
+
+  @@map("user_role")
+}
+
+enum JobStatus {
+  CREATED
+  SCHEDULED
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  RETRYING
+  CANCELLED
+  DEAD_LETTERED
+
+  @@map("job_status")
+}
+
+enum ScheduleType {
+  IMMEDIATE
+  DELAYED
+  RECURRING
+
+  @@map("schedule_type")
+}
+
+enum ScheduleStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  CANCELLED
+
+  @@map("schedule_status")
+}
+
+enum AttemptStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  TIMED_OUT
+  CANCELLED
+
+  @@map("attempt_status")
+}
+
+model User {
+  id           String     @id @default(uuid()) @db.Uuid
+  email        String     @unique @db.VarChar(255)
+  passwordHash String     @map("password_hash")
+  fullName     String     @map("full_name") @db.VarChar(120)
+  role         UserRole   @default(USER)
+  isActive     Boolean    @default(true) @map("is_active")
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  jobs         Job[]
+  schedules    Schedule[]
+
+  @@map("users")
+}
+
+model Schedule {
+  id              String         @id @default(uuid()) @db.Uuid
+  userId          String         @map("user_id") @db.Uuid
+  name            String         @db.VarChar(160)
+  jobType         String         @map("job_type") @db.VarChar(100)
+  payload         Json
+  cronExpression  String?        @map("cron_expression") @db.VarChar(100)
+  intervalSeconds Int?           @map("interval_seconds")
+  timezone        String         @default("UTC") @db.VarChar(64)
+  status          ScheduleStatus @default(ACTIVE)
+  nextRunAt       DateTime?      @map("next_run_at") @db.Timestamptz(3)
+  lastRunAt       DateTime?      @map("last_run_at") @db.Timestamptz(3)
+  maxAttempts     Int            @default(3) @map("max_attempts")
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user            User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  jobs            Job[]
+
+  @@index([status, nextRunAt], map: "idx_schedules_status_next_run_at")
+  @@index([userId, createdAt], map: "idx_schedules_user_id_created_at")
+  @@map("schedules")
+}
+
+model Job {
+  id              String       @id @default(uuid()) @db.Uuid
+  userId          String       @map("user_id") @db.Uuid
+  scheduleId      String?      @map("schedule_id") @db.Uuid
+  jobType         String       @map("job_type") @db.VarChar(100)
+  payload         Json
+  status          JobStatus    @default(SCHEDULED)
+  scheduleType    ScheduleType @default(IMMEDIATE) @map("schedule_type")
+  priority        Int          @default(0)
+  idempotencyKey  String?      @map("idempotency_key") @db.VarChar(128)
+  correlationId   String       @map("correlation_id") @db.VarChar(64)
+  scheduledAt     DateTime     @default(now()) @map("scheduled_at") @db.Timestamptz(3)
+  nextRunAt       DateTime?    @map("next_run_at") @db.Timestamptz(3)
+  attemptCount    Int          @default(0) @map("attempt_count")
+  maxAttempts     Int          @default(3) @map("max_attempts")
+  timeoutSeconds  Int          @default(30) @map("timeout_seconds")
+  leaseOwner      String?      @map("lease_owner") @db.VarChar(128)
+  leaseExpiresAt  DateTime?    @map("lease_expires_at") @db.Timestamptz(3)
+  fencingToken    Int          @default(0) @map("fencing_token")
+  version         Int          @default(1)
+  cancelRequested Boolean      @default(false) @map("cancel_requested")
+  lastError       String?      @map("last_error")
+  resultSummary   Json?        @map("result_summary")
+  completedAt     DateTime?    @map("completed_at") @db.Timestamptz(3)
+  cancelledAt     DateTime?    @map("cancelled_at") @db.Timestamptz(3)
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user            User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  schedule        Schedule?    @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
+  attempts        JobAttempt[]
+
+  @@unique([userId, idempotencyKey], map: "uq_jobs_user_id_idempotency_key")
+  @@index([status, nextRunAt], map: "idx_jobs_status_next_run_at")
+  @@index([userId, createdAt], map: "idx_jobs_user_id_created_at")
+  @@index([status, leaseExpiresAt], map: "idx_jobs_status_lease_expires_at")
+  @@index([scheduleId], map: "idx_jobs_schedule_id")
+  @@map("jobs")
+}
+
+model JobAttempt {
+  id            String        @id @default(uuid()) @db.Uuid
+  jobId         String        @map("job_id") @db.Uuid
+  attemptNumber Int           @map("attempt_number")
+  workerId      String?       @map("worker_id") @db.VarChar(128)
+  fencingToken  Int           @default(0) @map("fencing_token")
+  status        AttemptStatus @default(RUNNING)
+  startedAt     DateTime      @default(now()) @map("started_at") @db.Timestamptz(3)
+  finishedAt    DateTime?     @map("finished_at") @db.Timestamptz(3)
+  durationMs    Int?          @map("duration_ms")
+  errorCode     String?       @map("error_code") @db.VarChar(64)
+  errorMessage  String?       @map("error_message")
+  resultSummary Json?         @map("result_summary")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  job           Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, attemptNumber], map: "uq_job_attempts_job_id_attempt_number")
+  @@index([jobId, startedAt], map: "idx_job_attempts_job_id_started_at")
+  @@map("job_attempts")
+}
