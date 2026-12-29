@@ -9,8 +9,9 @@ Read both `AGENTS.md` and `PROJECT_BLUEPRINT.md` before starting any new day's w
 ## 1. Project Context & Agent Responsibility
 
 - **Project:** Distributed Job Scheduling & Execution Platform.
-- **Purpose:** A 20-day advanced portfolio engineering project demonstrating backend engineering, system design, distributed systems, cloud infrastructure, DevOps, reliability, and scalability.
-- **Workflow:** The user provides one focused daily task prompt at a time. Execute only that day's scope while strictly adhering to this file and `PROJECT_BLUEPRINT.md`.
+- **Purpose:** A 7-day advanced portfolio engineering project *(revised from the original 20-day plan)* demonstrating backend engineering, system design, distributed systems, cloud infrastructure, DevOps, reliability, and scalability.
+- **Roadmap:** Follow the revised **7-day roadmap** in `PROJECT_BLUEPRINT.md`. **Day 1** (Requirements Engineering & Project Foundation) and **Day 2** (High-Level Design / HLD) are completed.
+- **Workflow:** The user provides one focused daily task prompt at a time. **Each daily prompt is authoritative for its implementation scope.** Execute only that day's scope while strictly adhering to this file and `PROJECT_BLUEPRINT.md`.
 - **Goal:** Build a well-structured, tested, documented, and explainable engineering project — not merely a working demo.
 
 ---

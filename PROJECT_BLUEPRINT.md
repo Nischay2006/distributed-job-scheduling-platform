@@ -8,7 +8,7 @@ This document is the permanent architectural and roadmap reference for the **Dis
 
 Build a production-minded, fault-tolerant distributed platform capable of scheduling, dispatching, executing, monitoring, and recovering one-off and recurring jobs at scale.
 
-This is a **20-day advanced portfolio engineering project** designed to demonstrate:
+This is a **7-day advanced portfolio engineering project** *(revised from the original 20-day plan)* designed to demonstrate:
 - Backend engineering & clean modular TypeScript architecture
 - Distributed systems fundamentals (reliability, idempotency, retries, failure recovery, transactional outbox)
 - Asynchronous event-driven processing & real-time observability
@@ -89,30 +89,58 @@ flowchart LR
 
 ---
 
-## 5. Planned 20-Day Roadmap (Proposed Baseline)
+## 5. Revised 7-Day Roadmap
 
-> **Note:** This baseline maps the project scope across 20 days. The user's daily task prompt is authoritative for each day's exact scope and may refine this sequence.
+> **Timeline Revision Note:** Originally planned as a 20-day roadmap, the delivery timeline has been revised to **7 days total**. All architecture decisions, requirements, and technology choices remain preserved. **Each daily task prompt is authoritative for its exact implementation scope.**
 
-- **Day 1:** Requirements, architecture planning, `AGENTS.md`, `PROJECT_BLUEPRINT.md` *(current stage)*
-- **Day 2:** Repository structure, TypeScript backend bootstrap, tooling, config, `.env.example`, health endpoint
-- **Day 3:** PostgreSQL + Prisma setup, Docker Compose (Postgres, Redis, Kafka), initial schema design
-- **Day 4:** Job management REST API (CRUD, validation, error handling, state machine rules)
-- **Day 5:** Recurring schedules (cron/interval), job execution attempts, API tests
-- **Day 6:** Scheduler service (safe due-job claiming, transaction boundaries, multi-instance safety)
-- **Day 7:** Transactional Outbox pattern + Kafka producer/relay integration
-- **Day 8:** Kafka consumer & distributed worker runtime with graceful shutdown
-- **Day 9:** Idempotency guarantees, duplicate-delivery handling, retries with exponential backoff
-- **Day 10:** Dead-letter queue (DLQ), poison-pill handling, worker heartbeat/lease recovery
-- **Day 11:** Redis integration (caching, rate limiting, lightweight coordination)
-- **Day 12:** Real-time updates with Socket.IO + Redis adapter readiness
-- **Day 13:** React + TypeScript frontend dashboard (job list, create/edit/cancel, attempt history)
-- **Day 14:** Live dashboard updates, filters, DLQ/retry controls, polished UX
-- **Day 15:** Swagger/OpenAPI documentation + Postman collection
-- **Day 16:** Observability with Prometheus metrics, structured logging, Grafana dashboards
-- **Day 17:** Comprehensive automated tests (unit + integration) & k6 load testing / bottleneck tuning
-- **Day 18:** Production Dockerfiles, hardened Docker Compose, GitHub Actions CI pipeline
-- **Day 19:** Kubernetes manifests (Deployments, Services, ConfigMaps, Secrets template, HPA, probes)
-- **Day 20:** AWS deployment blueprint/execution, security review, final documentation, portfolio walkthrough
+### Completed Milestones
+
+- **DAY 1 — Requirements Engineering & Project Foundation** *(Completed)*
+  - `AGENTS.md`, `PROJECT_BLUEPRINT.md`
+  - `docs/requirements.md`, `docs/glossary.md`, `docs/project-scope.md`
+- **DAY 2 — High-Level Design (HLD)** *(Completed)*
+  - `docs/architecture/HLD.md`, `docs/architecture/system-context.md`, `docs/architecture/data-flow.md`
+  - `ADR-001` through `ADR-004`
+
+### Remaining Roadmap
+
+- **DAY 3 — Low-Level Design + Project Foundation**
+  - Database schema and ER diagram.
+  - API contracts.
+  - Backend and frontend initialization.
+  - PostgreSQL and Prisma.
+  - Docker development environment.
+  - Authentication and initial job management APIs.
+
+- **DAY 4 — Scheduler + Distributed Execution**
+  - Scheduler implementation.
+  - Kafka integration.
+  - Transactional outbox.
+  - Distributed workers.
+  - Job execution and state management.
+
+- **DAY 5 — Reliability + Frontend**
+  - Redis integration.
+  - Idempotency.
+  - Retry policies and DLQ.
+  - Worker heartbeats and recovery.
+  - React dashboard.
+  - Socket.IO real-time updates.
+
+- **DAY 6 — Deployment + DevOps**
+  - Docker Compose finalization.
+  - Kubernetes manifests and local deployment.
+  - AWS deployment.
+  - GitHub Actions CI/CD.
+  - Environment configuration and security.
+
+- **DAY 7 — Testing + Monitoring + Final Release**
+  - Unit and integration testing.
+  - k6 load testing.
+  - Prometheus and Grafana.
+  - Failure scenario testing.
+  - Documentation.
+  - Final GitHub release and demonstration.
 
 ---
 
