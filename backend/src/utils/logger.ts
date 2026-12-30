@@ -1,4 +1,4 @@
-import { env } from '../config/env';
+import { baseEnv } from '../config/base-env';
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -32,7 +32,7 @@ function redact(value: unknown, depth = 0): unknown {
     return {
       name: value.name,
       message: value.message,
-      ...(env.NODE_ENV !== 'production' ? { stack: value.stack } : {}),
+      ...(baseEnv.NODE_ENV !== 'production' ? { stack: value.stack } : {}),
     };
   }
   if (Array.isArray(value)) {
@@ -53,14 +53,14 @@ function redact(value: unknown, depth = 0): unknown {
 }
 
 function writeLog(level: LogLevel, message: string, context?: Record<string, unknown>): void {
-  if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[env.LOG_LEVEL]) {
+  if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[baseEnv.LOG_LEVEL]) {
     return;
   }
 
   const entry: Record<string, unknown> = {
     timestamp: new Date().toISOString(),
     level,
-    service: env.SERVICE_NAME,
+    service: baseEnv.SERVICE_NAME,
     message,
     ...(context ? (redact(context) as Record<string, unknown>) : {}),
   };

@@ -19,6 +19,45 @@ services:
     networks:
       - job-scheduler-net
 
+  # Official Apache Kafka 3.9.0 in single-node KRaft mode (no ZooKeeper required).
+  # Local dev only: replication factor 1 does not provide broker fault tolerance.
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: job-scheduler-kafka
+    hostname: kafka
+    restart: unless-stopped
+    ports:
+      - "${KAFKA_HOST_PORT:-9092}:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # Workaround for Apache Kafka 3.9.0 bug KAFKA-18281:
+      # Kafka 3.9.0 validates unadvertised CONTROLLER listeners for routable hosts,
+      # so CONTROLLER must bind to the container hostname (kafka) rather than 0.0.0.0.
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:${KAFKA_HOST_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks:
+      - job-scheduler-net
+
   backend:
     build:
       context: ./backend
@@ -40,6 +79,111 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
     ports:
       - "${BACKEND_PORT:-4000}:4000"
+    stop_grace_period: 15s
+    networks:
+      - job-scheduler-net
+
+  # No fixed container_name so this service can scale with `docker compose up --scale scheduler=2`.
+  # Deliberately omits JWT_SECRET (least privilege).
+  scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/scheduler.server.js"]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      SERVICE_NAME: job-scheduler-scheduler
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_scheduler}?schema=public
+      KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      SCHEDULER_POLL_INTERVAL_MS: ${SCHEDULER_POLL_INTERVAL_MS:-2000}
+      SCHEDULER_BATCH_SIZE: ${SCHEDULER_BATCH_SIZE:-25}
+      ENABLE_RECOVERY_SWEEPER: ${ENABLE_RECOVERY_SWEEPER:-true}
+      RECOVERY_POLL_INTERVAL_MS: ${RECOVERY_POLL_INTERVAL_MS:-15000}
+      RECOVERY_BATCH_SIZE: ${RECOVERY_BATCH_SIZE:-25}
+      RETRY_BASE_DELAY_MS: ${RETRY_BASE_DELAY_MS:-5000}
+      RETRY_MAX_DELAY_MS: ${RETRY_MAX_DELAY_MS:-60000}
+    stop_grace_period: 15s
+    networks:
+      - job-scheduler-net
+
+  # No fixed container_name so this service can scale with `docker compose up --scale outbox-publisher=2`.
+  outbox-publisher:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/outbox-publisher.server.js"]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      SERVICE_NAME: job-scheduler-outbox-publisher
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_scheduler}?schema=public
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-job-scheduler-platform}
+      KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      KAFKA_JOB_READY_PARTITIONS: ${KAFKA_JOB_READY_PARTITIONS:-3}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_PROVISION_TOPICS: ${KAFKA_PROVISION_TOPICS:-true}
+      OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-1500}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-25}
+      OUTBOX_CLAIM_LEASE_MS: ${OUTBOX_CLAIM_LEASE_MS:-30000}
+      OUTBOX_RETRY_BASE_DELAY_MS: ${OUTBOX_RETRY_BASE_DELAY_MS:-2000}
+      OUTBOX_RETRY_MAX_DELAY_MS: ${OUTBOX_RETRY_MAX_DELAY_MS:-60000}
+    stop_grace_period: 15s
+    networks:
+      - job-scheduler-net
+
+  # No fixed container_name so workers scale with `docker compose up --scale worker=3`.
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/worker.server.js"]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      SERVICE_NAME: job-scheduler-worker
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_scheduler}?schema=public
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-job-scheduler-platform}
+      KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      KAFKA_JOB_READY_PARTITIONS: ${KAFKA_JOB_READY_PARTITIONS:-3}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-job-execution-workers}
+      KAFKA_PROVISION_TOPICS: ${KAFKA_PROVISION_TOPICS:-true}
+      WORKER_LEASE_MS: ${WORKER_LEASE_MS:-60000}
+      WORKER_MAX_CONCURRENCY: ${WORKER_MAX_CONCURRENCY:-1}
+      RETRY_BASE_DELAY_MS: ${RETRY_BASE_DELAY_MS:-5000}
+      RETRY_MAX_DELAY_MS: ${RETRY_MAX_DELAY_MS:-60000}
+    stop_grace_period: 20s
     networks:
       - job-scheduler-net
 
@@ -60,6 +204,7 @@ services:
 
 volumes:
   pgdata:
+  kafkadata:
 
 networks:
   job-scheduler-net:

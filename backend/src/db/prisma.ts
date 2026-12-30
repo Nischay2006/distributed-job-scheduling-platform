@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { env } from '../config/env';
+import { baseEnv } from '../config/base-env';
 
 declare global {
   // Prevent multiple PrismaClient instances during hot reload in development.
@@ -10,10 +10,10 @@ declare global {
 export const prisma =
   global.__prisma__ ??
   new PrismaClient({
-    log: env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+    log: baseEnv.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
   });
 
-if (env.NODE_ENV !== 'production') {
+if (baseEnv.NODE_ENV !== 'production') {
   global.__prisma__ = prisma;
 }
 

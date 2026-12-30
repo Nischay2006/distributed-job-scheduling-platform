@@ -118,10 +118,24 @@ export function JobDetailPage() {
         <pre className="code-block">{JSON.stringify(job.payload, null, 2)}</pre>
       </div>
 
+      {job.resultSummary && (
+        <div className="card">
+          <h2>Result Summary</h2>
+          <pre className="code-block">{JSON.stringify(job.resultSummary, null, 2)}</pre>
+        </div>
+      )}
+
+      {job.lastError && (
+        <div className="card">
+          <h2>Last Error</h2>
+          <ErrorState message={job.lastError} />
+        </div>
+      )}
+
       <div className="card">
         <h2>Execution Attempts</h2>
         {!job.attempts || job.attempts.length === 0 ? (
-          <p className="muted">No execution attempts yet (workers begin in Day 4).</p>
+          <p className="muted">No execution attempts recorded yet.</p>
         ) : (
           <div className="table-wrap">
             <table>
