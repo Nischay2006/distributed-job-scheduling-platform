@@ -161,12 +161,50 @@ Response (`201 Created`, or `200 OK` if duplicate `idempotencyKey` for the same 
 
 ---
 
-## 3. Planned Future Endpoints (Days 4–7)
+## 3. Implemented Day 5 Endpoints
+
+| Method | Path | Auth | Status Codes | Description |
+|---|---|---|---|---|
+| `GET` | `/api/v1/jobs/:id/status` | `USER` (own) / `ADMIN` | `200`, `401`, `404` | Cached lightweight status lookup (Redis read-through with PostgreSQL fallback; returns `source: "cache" | "database"`). |
+| `GET` | `/api/v1/dlq` | `USER` (own) / `ADMIN` | `200`, `401` | List dead-lettered job entries (`page`, `limit`, `includeReplayed=true|false`). |
+| `POST` | `/api/v1/jobs/:id/replay` | `USER` (own) / `ADMIN` | `200`, `400`, `401`, `404`, `409` | Atomically replay a `DEAD_LETTERED` job back to `SCHEDULED`, extending `maxAttempts` while preserving all prior `job_attempts`. Supports `Idempotency-Key` header. |
+| `GET` | `/metrics` | Internal / Public (dev) | `200` | Prometheus text exposition metrics (`http_requests_total`, `jobs_by_status`, `outbox_pending_count`, `dlq_active_count`, `redis_up`, `socketio_connected_clients`, etc.). |
+
+`GET /readyz` now reports:
+```json
+{
+  "status": "ready",
+  "service": "job-scheduler-api",
+  "checks": {
+    "database": "up",
+    "redis": "up",
+    "kafka": "up"
+  },
+  "timestamp": "2026-12-31T08:00:00.000Z"
+}
+```
+*(API remains `200` with `status: "degraded"` when Redis is degraded or Kafka is unreachable as long as PostgreSQL is `up`, returning `503` only when PostgreSQL is down.)*
+
+**Socket.IO Events (Authenticated via `auth.token` or `Bearer` header):**
+- `job:updated` — emitted strictly to rooms `user:<ownerId>` and `role:ADMIN`:
+  ```json
+  {
+    "jobId": "uuid",
+    "jobType": "sms.send",
+    "status": "COMPLETED",
+    "attemptCount": 1,
+    "maxAttempts": 3,
+    "correlationId": "uuid",
+    "timestamp": "2026-12-31T08:00:05.000Z"
+  }
+  ```
+
+---
+
+## 4. Planned Future Endpoints (Days 6–7)
 
 | Planned Day | Endpoint | Purpose |
 |---|---|---|
-| Day 4 | `POST /api/v1/schedules`, `GET /api/v1/schedules`, `POST /api/v1/schedules/:id/pause`, `/resume` | Manage recurring cron/interval schedules |
-| Day 5 | `POST /api/v1/jobs/:id/retry` | Audited manual retry / DLQ replay |
-| Day 5 | `GET /api/v1/admin/workers`, `GET /api/v1/admin/analytics`, `GET /api/v1/admin/dlq` | `ADMIN` fleet, metrics, and DLQ inspection |
-| Day 5 | `PATCH /api/v1/admin/users/:id/role`, `/status` | `ADMIN` user management |
-| Day 7 | `GET /metrics`, `GET /api/v1/docs` | Prometheus scrape endpoint & Swagger/OpenAPI UI |
+| Day 6–7 | `POST /api/v1/schedules`, `GET /api/v1/schedules`, `POST /api/v1/schedules/:id/pause`, `/resume` | Manage recurring cron/interval schedules |
+| Day 6–7 | `GET /api/v1/admin/workers`, `GET /api/v1/admin/analytics`, `PATCH /api/v1/admin/users/:id/*` | `ADMIN` fleet & user management |
+| Day 7 | `GET /api/v1/docs` | Swagger / OpenAPI UI |

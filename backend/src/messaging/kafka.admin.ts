@@ -8,15 +8,29 @@ export interface TopicSpec {
   replicationFactor: number;
 }
 
-export async function ensureTopicsExist(
-  kafka: Kafka,
-  specs: TopicSpec[] = [
+export function getDefaultTopicSpecs(): TopicSpec[] {
+  return [
     {
       topic: kafkaEnv.KAFKA_JOB_READY_TOPIC,
       numPartitions: kafkaEnv.KAFKA_JOB_READY_PARTITIONS,
       replicationFactor: kafkaEnv.KAFKA_REPLICATION_FACTOR,
     },
-  ],
+    {
+      topic: kafkaEnv.KAFKA_JOB_STATUS_TOPIC,
+      numPartitions: kafkaEnv.KAFKA_JOB_READY_PARTITIONS,
+      replicationFactor: kafkaEnv.KAFKA_REPLICATION_FACTOR,
+    },
+    {
+      topic: kafkaEnv.KAFKA_JOB_DLQ_TOPIC,
+      numPartitions: kafkaEnv.KAFKA_JOB_READY_PARTITIONS,
+      replicationFactor: kafkaEnv.KAFKA_REPLICATION_FACTOR,
+    },
+  ];
+}
+
+export async function ensureTopicsExist(
+  kafka: Kafka,
+  specs: TopicSpec[] = getDefaultTopicSpecs(),
 ): Promise<void> {
   if (!kafkaEnv.KAFKA_PROVISION_TOPICS) {
     logger.info('Skipping automatic Kafka topic provisioning (KAFKA_PROVISION_TOPICS=false)');
@@ -55,5 +69,22 @@ export async function ensureTopicsExist(
     });
   } finally {
     await admin.disconnect();
+  }
+}
+
+export async function checkKafkaHealth(kafka: Kafka): Promise<'up' | 'down'> {
+  const admin = kafka.admin();
+  try {
+    await admin.connect();
+    await admin.listTopics();
+    return 'up';
+  } catch {
+    return 'down';
+  } finally {
+    try {
+      await admin.disconnect();
+    } catch {
+      // ignore disconnect cleanup errors
+    }
   }
 }

@@ -19,6 +19,25 @@ services:
     networks:
       - job-scheduler-net
 
+  # Redis 7 for ephemeral job-status caching and worker liveness visibility.
+  # Never used as the durable source of truth for job ownership or state.
+  redis:
+    image: redis:7-alpine
+    container_name: job-scheduler-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - job-scheduler-net
+
   # Official Apache Kafka 3.9.0 in single-node KRaft mode (no ZooKeeper required).
   # Local dev only: replication factor 1 does not provide broker fault tolerance.
   kafka:
@@ -67,6 +86,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_started
+      kafka:
+        condition: service_healthy
     environment:
       NODE_ENV: ${NODE_ENV:-development}
       PORT: 4000
@@ -77,6 +100,19 @@ services:
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-1h}
       BCRYPT_SALT_ROUNDS: ${BCRYPT_SALT_ROUNDS:-12}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      REDIS_ENABLED: ${REDIS_ENABLED:-true}
+      REDIS_URL: redis://redis:6379
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-jobsched:}
+      REDIS_CACHE_TTL_SECONDS: ${REDIS_CACHE_TTL_SECONDS:-60}
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-job-scheduler-platform}
+      KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      KAFKA_JOB_STATUS_TOPIC: ${KAFKA_JOB_STATUS_TOPIC:-job.status}
+      KAFKA_JOB_DLQ_TOPIC: ${KAFKA_JOB_DLQ_TOPIC:-job.dlq}
+      KAFKA_JOB_READY_PARTITIONS: ${KAFKA_JOB_READY_PARTITIONS:-3}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_STATUS_CONSUMER_GROUP: ${KAFKA_STATUS_CONSUMER_GROUP:-job-status-realtime}
+      KAFKA_PROVISION_TOPICS: ${KAFKA_PROVISION_TOPICS:-true}
     ports:
       - "${BACKEND_PORT:-4000}:4000"
     stop_grace_period: 15s
@@ -103,7 +139,12 @@ services:
       SERVICE_NAME: job-scheduler-scheduler
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_scheduler}?schema=public
+      REDIS_ENABLED: ${REDIS_ENABLED:-true}
+      REDIS_URL: redis://redis:6379
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-jobsched:}
       KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      KAFKA_JOB_STATUS_TOPIC: ${KAFKA_JOB_STATUS_TOPIC:-job.status}
+      KAFKA_JOB_DLQ_TOPIC: ${KAFKA_JOB_DLQ_TOPIC:-job.dlq}
       SCHEDULER_POLL_INTERVAL_MS: ${SCHEDULER_POLL_INTERVAL_MS:-2000}
       SCHEDULER_BATCH_SIZE: ${SCHEDULER_BATCH_SIZE:-25}
       ENABLE_RECOVERY_SWEEPER: ${ENABLE_RECOVERY_SWEEPER:-true}
@@ -111,6 +152,8 @@ services:
       RECOVERY_BATCH_SIZE: ${RECOVERY_BATCH_SIZE:-25}
       RETRY_BASE_DELAY_MS: ${RETRY_BASE_DELAY_MS:-5000}
       RETRY_MAX_DELAY_MS: ${RETRY_MAX_DELAY_MS:-60000}
+      RETRY_JITTER_RATIO: ${RETRY_JITTER_RATIO:-0.25}
+      METRICS_PORT: ${SCHEDULER_METRICS_PORT:-9101}
     stop_grace_period: 15s
     networks:
       - job-scheduler-net
@@ -139,6 +182,8 @@ services:
       KAFKA_BROKERS: kafka:29092
       KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-job-scheduler-platform}
       KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      KAFKA_JOB_STATUS_TOPIC: ${KAFKA_JOB_STATUS_TOPIC:-job.status}
+      KAFKA_JOB_DLQ_TOPIC: ${KAFKA_JOB_DLQ_TOPIC:-job.dlq}
       KAFKA_JOB_READY_PARTITIONS: ${KAFKA_JOB_READY_PARTITIONS:-3}
       KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
       KAFKA_PROVISION_TOPICS: ${KAFKA_PROVISION_TOPICS:-true}
@@ -147,6 +192,7 @@ services:
       OUTBOX_CLAIM_LEASE_MS: ${OUTBOX_CLAIM_LEASE_MS:-30000}
       OUTBOX_RETRY_BASE_DELAY_MS: ${OUTBOX_RETRY_BASE_DELAY_MS:-2000}
       OUTBOX_RETRY_MAX_DELAY_MS: ${OUTBOX_RETRY_MAX_DELAY_MS:-60000}
+      METRICS_PORT: ${OUTBOX_METRICS_PORT:-9102}
     stop_grace_period: 15s
     networks:
       - job-scheduler-net
@@ -172,17 +218,25 @@ services:
       SERVICE_NAME: job-scheduler-worker
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_scheduler}?schema=public
+      REDIS_ENABLED: ${REDIS_ENABLED:-true}
+      REDIS_URL: redis://redis:6379
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-jobsched:}
       KAFKA_BROKERS: kafka:29092
       KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-job-scheduler-platform}
       KAFKA_JOB_READY_TOPIC: ${KAFKA_JOB_READY_TOPIC:-job.dispatch}
+      KAFKA_JOB_STATUS_TOPIC: ${KAFKA_JOB_STATUS_TOPIC:-job.status}
+      KAFKA_JOB_DLQ_TOPIC: ${KAFKA_JOB_DLQ_TOPIC:-job.dlq}
       KAFKA_JOB_READY_PARTITIONS: ${KAFKA_JOB_READY_PARTITIONS:-3}
       KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
       KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-job-execution-workers}
       KAFKA_PROVISION_TOPICS: ${KAFKA_PROVISION_TOPICS:-true}
       WORKER_LEASE_MS: ${WORKER_LEASE_MS:-60000}
+      WORKER_HEARTBEAT_INTERVAL_MS: ${WORKER_HEARTBEAT_INTERVAL_MS:-15000}
       WORKER_MAX_CONCURRENCY: ${WORKER_MAX_CONCURRENCY:-1}
       RETRY_BASE_DELAY_MS: ${RETRY_BASE_DELAY_MS:-5000}
       RETRY_MAX_DELAY_MS: ${RETRY_MAX_DELAY_MS:-60000}
+      RETRY_JITTER_RATIO: ${RETRY_JITTER_RATIO:-0.25}
+      METRICS_PORT: ${WORKER_METRICS_PORT:-9103}
     stop_grace_period: 20s
     networks:
       - job-scheduler-net
@@ -193,6 +247,7 @@ services:
       dockerfile: Dockerfile
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:4000/api/v1}
+        VITE_SOCKET_URL: ${VITE_SOCKET_URL:-http://localhost:4000}
     container_name: job-scheduler-frontend
     restart: unless-stopped
     depends_on:
@@ -205,6 +260,7 @@ services:
 volumes:
   pgdata:
   kafkadata:
+  redisdata:
 
 networks:
   job-scheduler-net:

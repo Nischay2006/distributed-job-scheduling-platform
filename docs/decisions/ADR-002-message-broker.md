@@ -59,3 +59,9 @@ Publish future jobs immediately into Kafka and pause/sleep consumers until `sche
 
 - **Architectural richness vs. minimal footprint:** Adding Kafka makes local development and production operations heavier than a PostgreSQL-only queue, in exchange for decoupled async fan-out, durable log replay, consumer-group scalability, and reduced worker polling pressure on PostgreSQL.
 - **Latency vs. reliability:** Relaying from PostgreSQL outbox → Kafka adds a small scheduling-to-execution hop (milliseconds to ~1–2 seconds design target) compared to in-memory dispatch, in exchange for durability and crash safety.
+
+## Day 5 Implementation Note
+
+All three planned topics (`job.dispatch`, `job.status`, and `job.dlq`) are now provisioned via `ensureTopicsExist()` with `3` partitions (local `RF=1`).
+- `job.status` carries `JOB_STATUS_CHANGED` events written via the transactional outbox and consumed by the API's Socket.IO bridge (`job-status-realtime` consumer group).
+- `job.dlq` carries `JOB_DEAD_LETTERED` events written atomically inside PostgreSQL alongside `dlq_entries` and `jobs.status = 'DEAD_LETTERED'`.

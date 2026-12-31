@@ -74,8 +74,9 @@ model User {
   createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt    DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  jobs         Job[]
-  schedules    Schedule[]
+  jobs               Job[]
+  schedules          Schedule[]
+  replayedDlqEntries DlqEntry[]
 
   @@map("users")
 }
@@ -136,6 +137,7 @@ model Job {
   schedule        Schedule?     @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
   attempts        JobAttempt[]
   outboxEvents    OutboxEvent[]
+  dlqEntries      DlqEntry[]
 
   @@unique([userId, idempotencyKey], map: "uq_jobs_user_id_idempotency_key")
   @@index([status, nextRunAt], map: "idx_jobs_status_next_run_at")
@@ -192,4 +194,30 @@ model OutboxEvent {
   @@index([status, claimExpiresAt], map: "idx_outbox_events_status_claim_expires")
   @@index([aggregateId], map: "idx_outbox_events_aggregate_id")
   @@map("outbox_events")
+}
+
+model DlqEntry {
+  id                   String    @id @default(uuid()) @db.Uuid
+  jobId                String    @map("job_id") @db.Uuid
+  attemptNumber        Int       @map("attempt_number")
+  workerId             String?   @map("worker_id") @db.VarChar(128)
+  errorCode            String    @map("error_code") @db.VarChar(64)
+  errorMessage         String    @map("error_message")
+  correlationId        String    @map("correlation_id") @db.VarChar(64)
+  snapshot             Json
+  quarantinedAt        DateTime  @default(now()) @map("quarantined_at") @db.Timestamptz(3)
+  replayedAt           DateTime? @map("replayed_at") @db.Timestamptz(3)
+  replayedByUserId     String?   @map("replayed_by_user_id") @db.Uuid
+  replayIdempotencyKey String?   @map("replay_idempotency_key") @db.VarChar(128)
+  replayCount          Int       @default(0) @map("replay_count")
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  job                  Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  replayedBy           User?     @relation(fields: [replayedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([jobId, replayIdempotencyKey], map: "uq_dlq_entries_job_replay_key")
+  @@index([jobId, quarantinedAt], map: "idx_dlq_entries_job_id_quarantined")
+  @@index([replayedAt, quarantinedAt], map: "idx_dlq_entries_replayed_at_quarantined")
+  @@map("dlq_entries")
 }

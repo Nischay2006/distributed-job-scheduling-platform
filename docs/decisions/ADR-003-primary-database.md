@@ -56,3 +56,8 @@ Mature relational database supporting transactions and `SKIP LOCKED` (MySQL 8+).
 
 - **Correctness & durability vs. raw single-node throughput:** PostgreSQL is slightly slower per operation than in-memory Redis, and requires index/vacuum/pool discipline, in exchange for rock-solid ACID correctness, rich relational queries, and zero silent data loss on process crashes.
 - **Simplicity vs. infinite write scale:** Starting with one primary PostgreSQL instance (plus Multi-AZ standby in production) introduces a potential single write bottleneck at extreme scale (tens of thousands of jobs/sec). At portfolio and realistic mid-scale targets (~100+ jobs/sec design goal), proper indexing, batching, and pooling handle the load cleanly.
+
+## Day 5 Implementation Note
+
+- Added the `dlq_entries` table (migration `20261231000000_add_dlq_entries`) preserving quarantined snapshots and audited manual replay metadata without deleting `job_attempts` history.
+- Integrated Redis 7 (`ioredis`) strictly as an ephemeral TTL read cache (`job:status:<id>`) and short-TTL worker presence indicator (`worker:heartbeat:<workerId>`). Authoritative job leases and renewals remain enforced exclusively in PostgreSQL (`fencing_token` + `lease_owner`).

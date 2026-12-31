@@ -1,14 +1,24 @@
 import crypto from 'crypto';
 import { JobStatus } from '@prisma/client';
+import { jobStatusCache } from '../cache/job-status-cache';
+import { kafkaEnv } from '../config/kafka-env';
 import { prisma } from '../db/prisma';
 import { JOB_READY_EVENT_TYPE } from '../messaging/events';
+import { metrics } from '../observability/metrics';
+import { enqueueDlqOutboxEvent, enqueueJobStatusOutboxEvent } from '../outbox/outbox-events';
 import { logger } from '../utils/logger';
+import { computeRetryDelayMs } from '../utils/retry';
+
+export { computeRetryDelayMs };
 
 interface ClaimedDueJobRow {
   id: string;
+  user_id: string;
   job_type: string;
   correlation_id: string;
   scheduled_at: Date;
+  attempt_count: number;
+  max_attempts: number;
 }
 
 export interface ClaimedDueJobResult {
@@ -24,36 +34,40 @@ export interface StaleRecoveryResult {
   attemptNumber: number;
   previousLeaseOwner: string | null;
   newFencingToken: number;
+  dlqEntryId?: string;
 }
 
-/**
- * Computes bounded exponential backoff delay (ms) without jitter (Day 5 adds jitter & policies).
- */
-export function computeRetryDelayMs(
-  attemptCount: number,
-  baseDelayMs: number,
-  maxDelayMs: number,
-): number {
-  const exponent = Math.max(0, attemptCount - 1);
-  return Math.min(maxDelayMs, baseDelayMs * Math.pow(2, exponent));
+export interface SchedulerTopics {
+  jobReadyTopic: string;
+  jobStatusTopic: string;
+  jobDlqTopic: string;
 }
 
 export class SchedulerService {
+  private readonly topics: SchedulerTopics;
+
   constructor(
     private readonly schedulerId: string,
-    private readonly jobReadyTopic: string,
+    jobReadyTopic: string,
     private readonly batchSize: number,
-  ) {}
+    extraTopics?: Partial<Pick<SchedulerTopics, 'jobStatusTopic' | 'jobDlqTopic'>>,
+  ) {
+    this.topics = {
+      jobReadyTopic,
+      jobStatusTopic: extraTopics?.jobStatusTopic ?? kafkaEnv.KAFKA_JOB_STATUS_TOPIC,
+      jobDlqTopic: extraTopics?.jobDlqTopic ?? kafkaEnv.KAFKA_JOB_DLQ_TOPIC,
+    };
+  }
 
   /**
-   * Atomically claims due SCHEDULED jobs and writes JOB_READY outbox events
-   * in the same PostgreSQL transaction using SELECT ... FOR UPDATE SKIP LOCKED.
+   * Atomically claims due SCHEDULED jobs and writes JOB_READY + JOB_STATUS_CHANGED
+   * outbox events in the same PostgreSQL transaction using SELECT ... FOR UPDATE SKIP LOCKED.
    * Safe for multiple concurrent scheduler instances.
    */
   async claimDueJobsAndEnqueueOutbox(): Promise<ClaimedDueJobResult[]> {
     const claimed = await prisma.$transaction(async (tx) => {
       const dueJobs = await tx.$queryRaw<ClaimedDueJobRow[]>`
-        SELECT id, job_type, correlation_id, scheduled_at
+        SELECT id, user_id, job_type, correlation_id, scheduled_at, attempt_count, max_attempts
         FROM "jobs"
         WHERE status = 'SCHEDULED'::"job_status"
           AND next_run_at IS NOT NULL
@@ -99,11 +113,23 @@ export class SchedulerService {
             eventType: JOB_READY_EVENT_TYPE,
             aggregateType: 'JOB',
             aggregateId: job.id,
-            topic: this.jobReadyTopic,
+            topic: this.topics.jobReadyTopic,
             partitionKey: job.id,
             payload: eventPayload,
             correlationId: job.correlation_id,
           },
+        });
+
+        await enqueueJobStatusOutboxEvent(tx, {
+          topic: this.topics.jobStatusTopic,
+          jobId: job.id,
+          userId: job.user_id,
+          jobType: job.job_type,
+          status: JobStatus.QUEUED,
+          attemptCount: job.attempt_count,
+          maxAttempts: job.max_attempts,
+          correlationId: job.correlation_id,
+          occurredAt: now,
         });
 
         results.push({
@@ -118,7 +144,15 @@ export class SchedulerService {
     });
 
     if (claimed.length > 0) {
+      metrics.incrementCounter(
+        'scheduler_jobs_claimed_total',
+        'Due jobs claimed by scheduler and enqueued to outbox',
+        { schedulerId: this.schedulerId },
+        claimed.length,
+      );
+
       for (const item of claimed) {
+        await jobStatusCache.invalidate(item.jobId);
         logger.info('Scheduler claimed due job and created outbox event', {
           schedulerId: this.schedulerId,
           jobId: item.jobId,
@@ -137,18 +171,22 @@ export class SchedulerService {
   }
 
   /**
-   * Basic stale-execution recovery foundation (Day 5 adds active heartbeats & DLQ).
    * Detects jobs stuck in RUNNING past lease_expires_at, closes their stale attempt
-   * as TIMED_OUT, increments fencing_token to block waking zombie workers, and
-   * reschedules (if attempts remain) or marks FAILED (if exhausted).
+   * as TIMED_OUT (with elapsed duration), increments fencing_token to block waking
+   * zombie workers, and either reschedules (with exponential backoff + jitter) or
+   * atomically dead-letters (creating dlq_entries + job.dlq outbox event).
    */
   async recoverExpiredLeases(
     batchSize: number,
     retryBaseDelayMs: number,
     retryMaxDelayMs: number,
+    jitterRatio = 0,
+    randomFn?: () => number,
   ): Promise<StaleRecoveryResult[]> {
     interface ExpiredJobRow {
       id: string;
+      user_id: string;
+      job_type: string;
       attempt_count: number;
       max_attempts: number;
       lease_owner: string | null;
@@ -159,7 +197,7 @@ export class SchedulerService {
 
     const recovered = await prisma.$transaction(async (tx) => {
       const expired = await tx.$queryRaw<ExpiredJobRow[]>`
-        SELECT id, attempt_count, max_attempts, lease_owner, fencing_token, correlation_id, cancel_requested
+        SELECT id, user_id, job_type, attempt_count, max_attempts, lease_owner, fencing_token, correlation_id, cancel_requested
         FROM "jobs"
         WHERE status = 'RUNNING'::"job_status"
           AND lease_expires_at IS NOT NULL
@@ -170,6 +208,7 @@ export class SchedulerService {
       `;
 
       const results: StaleRecoveryResult[] = [];
+      const now = new Date();
 
       for (const job of expired) {
         const nextFencingToken = job.fencing_token + 1;
@@ -190,17 +229,55 @@ export class SchedulerService {
         let newStatus: JobStatus;
         let nextRunAt: Date | null = null;
         let cancelledAt: Date | null = null;
+        let dlqEntryId: string | undefined;
 
         if (job.cancel_requested) {
           newStatus = JobStatus.CANCELLED;
-          cancelledAt = new Date();
+          cancelledAt = now;
         } else if (job.attempt_count < job.max_attempts) {
-          // Follow valid state machine path: RUNNING -> RETRYING -> SCHEDULED (atomic inside tx).
           newStatus = JobStatus.SCHEDULED;
-          const delayMs = computeRetryDelayMs(job.attempt_count, retryBaseDelayMs, retryMaxDelayMs);
+          const delayMs = computeRetryDelayMs(job.attempt_count, retryBaseDelayMs, retryMaxDelayMs, {
+            jitterRatio,
+            randomFn,
+          });
           nextRunAt = new Date(Date.now() + delayMs);
         } else {
-          newStatus = JobStatus.FAILED;
+          // Retries exhausted -> dead-letter atomically with DLQ record + outbox event.
+          newStatus = JobStatus.DEAD_LETTERED;
+          dlqEntryId = crypto.randomUUID();
+          await tx.dlqEntry.create({
+            data: {
+              id: dlqEntryId,
+              jobId: job.id,
+              attemptNumber,
+              workerId: job.lease_owner,
+              errorCode: 'LEASE_EXPIRED',
+              errorMessage: 'Execution lease expired and max attempts were exhausted',
+              correlationId: job.correlation_id,
+              snapshot: {
+                jobType: job.job_type,
+                attemptCount: job.attempt_count,
+                maxAttempts: job.max_attempts,
+                previousLeaseOwner: job.lease_owner,
+                reason: 'LEASE_EXPIRED_EXHAUSTED',
+              },
+              quarantinedAt: now,
+            },
+          });
+
+          await enqueueDlqOutboxEvent(tx, {
+            topic: this.topics.jobDlqTopic,
+            dlqEntryId,
+            jobId: job.id,
+            userId: job.user_id,
+            jobType: job.job_type,
+            attemptNumber,
+            workerId: job.lease_owner,
+            errorCode: 'LEASE_EXPIRED',
+            errorMessage: 'Execution lease expired and max attempts were exhausted',
+            correlationId: job.correlation_id,
+            quarantinedAt: now,
+          });
         }
 
         await tx.$executeRaw`
@@ -219,12 +296,25 @@ export class SchedulerService {
             AND fencing_token = ${job.fencing_token}
         `;
 
+        await enqueueJobStatusOutboxEvent(tx, {
+          topic: this.topics.jobStatusTopic,
+          jobId: job.id,
+          userId: job.user_id,
+          jobType: job.job_type,
+          status: newStatus,
+          attemptCount: job.attempt_count,
+          maxAttempts: job.max_attempts,
+          correlationId: job.correlation_id,
+          occurredAt: now,
+        });
+
         results.push({
           jobId: job.id,
           newStatus,
           attemptNumber,
           previousLeaseOwner: job.lease_owner,
           newFencingToken: nextFencingToken,
+          dlqEntryId,
         });
       }
 
@@ -232,6 +322,17 @@ export class SchedulerService {
     });
 
     for (const item of recovered) {
+      await jobStatusCache.invalidate(item.jobId);
+      metrics.incrementCounter(
+        'scheduler_leases_recovered_total',
+        'Expired worker execution leases recovered',
+        { newStatus: item.newStatus },
+      );
+      if (item.newStatus === JobStatus.DEAD_LETTERED) {
+        metrics.incrementCounter('jobs_dead_lettered_total', 'Jobs routed to Dead Letter Queue', {
+          reason: 'LEASE_EXPIRED',
+        });
+      }
       logger.warn('Recovered job with expired execution lease', {
         schedulerId: this.schedulerId,
         jobId: item.jobId,
@@ -239,6 +340,7 @@ export class SchedulerService {
         previousWorkerId: item.previousLeaseOwner,
         newStatus: item.newStatus,
         newFencingToken: item.newFencingToken,
+        dlqEntryId: item.dlqEntryId,
       });
     }
 

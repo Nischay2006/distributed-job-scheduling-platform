@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ApiClientError } from '../api/client';
-import { cancelJob, getJob } from '../api/jobs.api';
+import { cancelJob, getJob, replayDlqJob } from '../api/jobs.api';
 import { ErrorState } from '../components/ErrorState';
 import { LoadingState } from '../components/LoadingState';
 import { StatusBadge } from '../components/StatusBadge';
+import { useRealtime } from '../context/RealtimeContext';
 import { Job } from '../types/api';
 
 const CANCELLABLE_STATUSES = new Set(['CREATED', 'SCHEDULED', 'QUEUED', 'RETRYING', 'RUNNING']);
 
 export function JobDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const { subscribeToJobUpdates, subscribeToReconnect } = useRealtime();
   const [job, setJob] = useState<Job | null>(null);
   const [loading, setLoading] = useState(true);
   const [cancelling, setCancelling] = useState(false);
+  const [replaying, setReplaying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadJob = useCallback(async () => {
@@ -34,6 +37,23 @@ export function JobDetailPage() {
     void loadJob();
   }, [loadJob]);
 
+  // Refetch authoritative details from PostgreSQL when Socket.IO reports a change or reconnects.
+  useEffect(() => {
+    if (!id) return;
+    const unsubUpdate = subscribeToJobUpdates((event) => {
+      if (event.jobId === id) {
+        void loadJob();
+      }
+    });
+    const unsubReconnect = subscribeToReconnect(() => {
+      void loadJob();
+    });
+    return () => {
+      unsubUpdate();
+      unsubReconnect();
+    };
+  }, [id, subscribeToJobUpdates, subscribeToReconnect, loadJob]);
+
   const handleCancel = async () => {
     if (!id) return;
     setCancelling(true);
@@ -48,7 +68,21 @@ export function JobDetailPage() {
     }
   };
 
-  if (loading) return <LoadingState message="Loading job details..." />;
+  const handleReplay = async () => {
+    if (!id) return;
+    setReplaying(true);
+    setError(null);
+    try {
+      await replayDlqJob(id, { additionalAttempts: 3 });
+      await loadJob();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Failed to replay job.');
+    } finally {
+      setReplaying(false);
+    }
+  };
+
+  if (loading && !job) return <LoadingState message="Loading job details..." />;
   if (error && !job) return <ErrorState message={error} onRetry={() => void loadJob()} />;
   if (!job) return <ErrorState message="Job not found." />;
 
@@ -65,6 +99,16 @@ export function JobDetailPage() {
           <Link to="/" className="btn btn-secondary">
             Back
           </Link>
+          {job.status === 'DEAD_LETTERED' && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={replaying}
+              onClick={() => void handleReplay()}
+            >
+              {replaying ? 'Replaying...' : 'Replay Job (+3 attempts)'}
+            </button>
+          )}
           {CANCELLABLE_STATUSES.has(job.status) && (
             <button
               type="button"
@@ -165,6 +209,38 @@ export function JobDetailPage() {
           </div>
         )}
       </div>
+
+      {job.dlqEntries && job.dlqEntries.length > 0 && (
+        <div className="card">
+          <h2>Dead Letter History</h2>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Quarantined (UTC)</th>
+                  <th>Attempt #</th>
+                  <th>Error Code</th>
+                  <th>Replayed At</th>
+                  <th>Replays</th>
+                </tr>
+              </thead>
+              <tbody>
+                {job.dlqEntries.map((entry) => (
+                  <tr key={entry.id}>
+                    <td>{new Date(entry.quarantinedAt).toISOString()}</td>
+                    <td>{entry.attemptNumber}</td>
+                    <td>
+                      <code>{entry.errorCode}</code>
+                    </td>
+                    <td>{entry.replayedAt ? new Date(entry.replayedAt).toISOString() : '—'}</td>
+                    <td>{entry.replayCount}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

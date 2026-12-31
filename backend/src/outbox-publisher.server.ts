@@ -4,6 +4,7 @@ import { disconnectDatabase } from './db/prisma';
 import { ensureTopicsExist } from './messaging/kafka.admin';
 import { createKafkaClient } from './messaging/kafka.client';
 import { KafkaMessagePublisher } from './messaging/kafka.producer';
+import { startMetricsServer } from './observability/metrics';
 import { OutboxPublisherService } from './outbox/outbox-publisher.service';
 import { logger } from './utils/logger';
 
@@ -16,6 +17,8 @@ const outboxService = new OutboxPublisherService(kafkaPublisher, {
   retryBaseDelayMs: runtimeEnv.OUTBOX_RETRY_BASE_DELAY_MS,
   retryMaxDelayMs: runtimeEnv.OUTBOX_RETRY_MAX_DELAY_MS,
 });
+
+const metricsServer = startMetricsServer(runtimeEnv.METRICS_PORT, 'job-scheduler-outbox-publisher');
 
 let isShuttingDown = false;
 let pollInFlight = false;
@@ -45,7 +48,11 @@ async function start(): Promise<void> {
   logger.info('Outbox publisher process started', {
     publisherId: runtimeEnv.outboxPublisherId,
     brokers: kafkaEnv.brokers,
-    topic: kafkaEnv.KAFKA_JOB_READY_TOPIC,
+    topics: [
+      kafkaEnv.KAFKA_JOB_READY_TOPIC,
+      kafkaEnv.KAFKA_JOB_STATUS_TOPIC,
+      kafkaEnv.KAFKA_JOB_DLQ_TOPIC,
+    ],
     pollIntervalMs: runtimeEnv.OUTBOX_POLL_INTERVAL_MS,
     batchSize: runtimeEnv.OUTBOX_BATCH_SIZE,
     claimLeaseMs: runtimeEnv.OUTBOX_CLAIM_LEASE_MS,
@@ -78,6 +85,7 @@ async function shutdown(signal: string): Promise<void> {
   }
 
   try {
+    metricsServer?.close();
     await kafkaPublisher.disconnect();
     await disconnectDatabase();
     logger.info('Outbox publisher disconnected cleanly', {

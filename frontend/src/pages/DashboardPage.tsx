@@ -5,6 +5,7 @@ import { checkApiHealth, listJobs } from '../api/jobs.api';
 import { ErrorState } from '../components/ErrorState';
 import { LoadingState } from '../components/LoadingState';
 import { StatusBadge } from '../components/StatusBadge';
+import { useRealtime } from '../context/RealtimeContext';
 import { Job, JobStatus } from '../types/api';
 
 const STATUS_OPTIONS: Array<JobStatus | ''> = [
@@ -21,6 +22,7 @@ const STATUS_OPTIONS: Array<JobStatus | ''> = [
 ];
 
 export function DashboardPage() {
+  const { connectionState, subscribeToJobUpdates, subscribeToReconnect } = useRealtime();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
@@ -55,25 +57,72 @@ export function DashboardPage() {
       .catch(() => setApiStatus('unreachable'));
   }, []);
 
+  // Real-time Socket.IO updates (ephemeral push; PostgreSQL remains authoritative).
+  useEffect(() => {
+    const unsubscribeUpdates = subscribeToJobUpdates((event) => {
+      setJobs((prev) => {
+        const exists = prev.some((job) => job.id === event.jobId);
+        if (!exists) {
+          // A newly created or newly matching job appeared; refresh page 1 quietly.
+          if (page === 1 && (!statusFilter || statusFilter === event.status)) {
+            void loadJobs();
+          }
+          return prev;
+        }
+
+        const updated = prev.map((job) =>
+          job.id === event.jobId
+            ? {
+                ...job,
+                status: event.status,
+                attemptCount: event.attemptCount,
+                maxAttempts: event.maxAttempts,
+                updatedAt: event.timestamp,
+              }
+            : job,
+        );
+
+        return statusFilter ? updated.filter((job) => job.status === statusFilter) : updated;
+      });
+    });
+
+    const unsubscribeReconnect = subscribeToReconnect(() => {
+      void loadJobs();
+    });
+
+    return () => {
+      unsubscribeUpdates();
+      unsubscribeReconnect();
+    };
+  }, [subscribeToJobUpdates, subscribeToReconnect, loadJobs, page, statusFilter]);
+
   return (
     <section className="stack">
       <div className="page-header">
         <div>
           <h1>Jobs Dashboard</h1>
           <p className="muted">
-            Day 3 foundation shell — jobs are persisted in PostgreSQL; distributed execution
-            begins in Day 4.
+            Real-time job lifecycle updates via Socket.IO — PostgreSQL remains the source of truth.
           </p>
         </div>
-        <Link to="/jobs/new" className="btn btn-primary">
-          + New Job
-        </Link>
+        <div className="toolbar">
+          <Link to="/dlq" className="btn btn-secondary">
+            View DLQ
+          </Link>
+          <Link to="/jobs/new" className="btn btn-primary">
+            + New Job
+          </Link>
+        </div>
       </div>
 
       <div className="summary-grid">
         <div className="card summary-card">
           <span className="muted">API Health</span>
           <strong>{apiStatus}</strong>
+        </div>
+        <div className="card summary-card">
+          <span className="muted">Live Stream</span>
+          <strong>{connectionState}</strong>
         </div>
         <div className="card summary-card">
           <span className="muted">Matching Jobs</span>

@@ -39,6 +39,34 @@ export interface JobAttempt {
   resultSummary: Record<string, unknown> | null;
 }
 
+export interface DlqEntry {
+  id: string;
+  jobId: string;
+  attemptNumber: number;
+  workerId: string | null;
+  errorCode: string;
+  errorMessage: string;
+  correlationId: string;
+  snapshot: Record<string, unknown>;
+  quarantinedAt: string;
+  replayedAt: string | null;
+  replayedByUserId: string | null;
+  replayCount: number;
+  job?: Pick<
+    Job,
+    | 'id'
+    | 'userId'
+    | 'jobType'
+    | 'status'
+    | 'attemptCount'
+    | 'maxAttempts'
+    | 'correlationId'
+    | 'lastError'
+    | 'scheduledAt'
+    | 'updatedAt'
+  >;
+}
+
 export interface Job {
   id: string;
   userId: string;
@@ -63,6 +91,17 @@ export interface Job {
   createdAt: string;
   updatedAt: string;
   attempts?: JobAttempt[];
+  dlqEntries?: DlqEntry[];
+}
+
+export interface JobUpdatedEvent {
+  jobId: string;
+  jobType: string;
+  status: JobStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  correlationId: string;
+  timestamp: string;
 }
 
 export interface Pagination {
@@ -74,6 +113,11 @@ export interface Pagination {
 
 export interface PaginatedJobsResponse {
   data: Job[];
+  pagination: Pagination;
+}
+
+export interface PaginatedDlqResponse {
+  data: DlqEntry[];
   pagination: Pagination;
 }
 

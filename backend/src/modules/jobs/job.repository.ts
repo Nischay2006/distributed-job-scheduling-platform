@@ -1,5 +1,7 @@
 import { JobStatus, Prisma, ScheduleType } from '@prisma/client';
+import { kafkaEnv } from '../../config/kafka-env';
 import { prisma } from '../../db/prisma';
+import { enqueueJobStatusOutboxEvent } from '../../outbox/outbox-events';
 import { DIRECTLY_CANCELLABLE_STATUSES } from './job.state-machine';
 
 export interface CreateJobRecordData {
@@ -29,21 +31,37 @@ export class JobRepository {
   }
 
   async create(data: CreateJobRecordData) {
-    return prisma.job.create({
-      data: {
-        userId: data.userId,
-        jobType: data.jobType,
-        payload: data.payload,
-        status: JobStatus.SCHEDULED,
-        scheduleType: data.scheduleType,
-        priority: data.priority,
-        maxAttempts: data.maxAttempts,
-        timeoutSeconds: data.timeoutSeconds,
-        idempotencyKey: data.idempotencyKey ?? null,
-        correlationId: data.correlationId,
-        scheduledAt: data.scheduledAt,
-        nextRunAt: data.nextRunAt,
-      },
+    return prisma.$transaction(async (tx) => {
+      const job = await tx.job.create({
+        data: {
+          userId: data.userId,
+          jobType: data.jobType,
+          payload: data.payload,
+          status: JobStatus.SCHEDULED,
+          scheduleType: data.scheduleType,
+          priority: data.priority,
+          maxAttempts: data.maxAttempts,
+          timeoutSeconds: data.timeoutSeconds,
+          idempotencyKey: data.idempotencyKey ?? null,
+          correlationId: data.correlationId,
+          scheduledAt: data.scheduledAt,
+          nextRunAt: data.nextRunAt,
+        },
+      });
+
+      await enqueueJobStatusOutboxEvent(tx, {
+        topic: kafkaEnv.KAFKA_JOB_STATUS_TOPIC,
+        jobId: job.id,
+        userId: job.userId,
+        jobType: job.jobType,
+        status: job.status,
+        attemptCount: job.attemptCount,
+        maxAttempts: job.maxAttempts,
+        correlationId: job.correlationId,
+        occurredAt: job.createdAt,
+      });
+
+      return job;
     });
   }
 
@@ -54,6 +72,24 @@ export class JobRepository {
         attempts: {
           orderBy: { attemptNumber: 'asc' },
         },
+        dlqEntries: {
+          orderBy: { quarantinedAt: 'desc' },
+        },
+      },
+    });
+  }
+
+  async findStatusSummaryById(id: string) {
+    return prisma.job.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        attemptCount: true,
+        maxAttempts: true,
+        updatedAt: true,
+        correlationId: true,
       },
     });
   }
@@ -92,10 +128,11 @@ export class JobRepository {
 
   /**
    * Atomically cancels a job only if its current status is in DIRECTLY_CANCELLABLE_STATUSES.
-   * Prevents race conditions between user cancellation and Day 4 scheduler/worker claims.
+   * Writes JOB_STATUS_CHANGED outbox event in the same transaction.
    */
   async cancelConditionally(id: string) {
     return prisma.$transaction(async (tx) => {
+      const now = new Date();
       const result = await tx.job.updateMany({
         where: {
           id,
@@ -104,7 +141,7 @@ export class JobRepository {
         data: {
           status: JobStatus.CANCELLED,
           cancelRequested: true,
-          cancelledAt: new Date(),
+          cancelledAt: now,
           nextRunAt: null,
           version: { increment: 1 },
         },
@@ -114,13 +151,26 @@ export class JobRepository {
         return null;
       }
 
-      return tx.job.findUnique({ where: { id } });
+      const job = await tx.job.findUniqueOrThrow({ where: { id } });
+      await enqueueJobStatusOutboxEvent(tx, {
+        topic: kafkaEnv.KAFKA_JOB_STATUS_TOPIC,
+        jobId: job.id,
+        userId: job.userId,
+        jobType: job.jobType,
+        status: job.status,
+        attemptCount: job.attemptCount,
+        maxAttempts: job.maxAttempts,
+        correlationId: job.correlationId,
+        occurredAt: now,
+      });
+
+      return job;
     });
   }
 
   /**
    * Flags cooperative cancellation when a job is already RUNNING.
-   * Day 4 workers must inspect cancelRequested before committing COMPLETED.
+   * Workers inspect cancelRequested before committing COMPLETED.
    */
   async requestCooperativeCancellation(id: string) {
     return prisma.$transaction(async (tx) => {

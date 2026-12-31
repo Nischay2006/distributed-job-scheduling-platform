@@ -1,4 +1,11 @@
-import { Job, JobStatus, PaginatedJobsResponse, ScheduleType } from '../types/api';
+import {
+  DlqEntry,
+  Job,
+  JobStatus,
+  PaginatedDlqResponse,
+  PaginatedJobsResponse,
+  ScheduleType,
+} from '../types/api';
 import { apiRequest } from './client';
 
 export interface CreateJobPayload {
@@ -47,6 +54,29 @@ export function cancelJob(
     `/jobs/${encodeURIComponent(id)}/cancel`,
     { method: 'POST' },
   );
+}
+
+export function listDlqEntries(params: {
+  page?: number;
+  limit?: number;
+  includeReplayed?: boolean;
+}): Promise<PaginatedDlqResponse> {
+  const query = new URLSearchParams();
+  if (params.page) query.set('page', String(params.page));
+  if (params.limit) query.set('limit', String(params.limit));
+  if (params.includeReplayed) query.set('includeReplayed', 'true');
+  const qs = query.toString();
+  return apiRequest<PaginatedDlqResponse>(`/dlq${qs ? `?${qs}` : ''}`);
+}
+
+export function replayDlqJob(
+  jobId: string,
+  options: { additionalAttempts?: number; idempotencyKey?: string } = {},
+): Promise<{ job: Job; dlqEntry: DlqEntry | null; idempotentReplay: boolean }> {
+  return apiRequest(`/jobs/${encodeURIComponent(jobId)}/replay`, {
+    method: 'POST',
+    body: options,
+  });
 }
 
 export function checkApiHealth(): Promise<{

@@ -1,5 +1,7 @@
 import { JobStatus, Prisma, ScheduleType, UserRole } from '@prisma/client';
+import { jobStatusCache } from '../../cache/job-status-cache';
 import { AuthenticatedUser } from '../../middleware/auth.middleware';
+import { emitJobUpdatedEvent } from '../../realtime/socket.server';
 import { AppError } from '../../utils/app-error';
 import { jobRepository, JobRepository } from './job.repository';
 import { CreateJobInput, ListJobsQuery } from './job.schemas';
@@ -49,6 +51,27 @@ export class JobService {
         nextRunAt: scheduledAt,
       });
 
+      await jobStatusCache.set({
+        jobId: job.id,
+        userId: job.userId,
+        status: job.status,
+        attemptCount: job.attemptCount,
+        maxAttempts: job.maxAttempts,
+        updatedAt: job.updatedAt.toISOString(),
+        correlationId: job.correlationId,
+      });
+
+      emitJobUpdatedEvent({
+        jobId: job.id,
+        userId: job.userId,
+        jobType: job.jobType,
+        status: job.status,
+        attemptCount: job.attemptCount,
+        maxAttempts: job.maxAttempts,
+        correlationId: job.correlationId,
+        timestamp: job.updatedAt.toISOString(),
+      });
+
       return { job, idempotentReplay: false };
     } catch (err) {
       // Handle race where two identical idempotent requests arrive concurrently.
@@ -73,6 +96,54 @@ export class JobService {
     }
     this.assertOwnership(job.userId, actor);
     return job;
+  }
+
+  /**
+   * Returns a lightweight job status snapshot using Redis read-through cache,
+   * falling back transparently to PostgreSQL when cache misses or Redis is unavailable.
+   */
+  async getJobStatusSnapshot(actor: AuthenticatedUser, id: string) {
+    const cached = await jobStatusCache.get(id);
+    if (cached) {
+      this.assertOwnership(cached.userId, actor);
+      return {
+        jobId: cached.jobId,
+        status: cached.status,
+        attemptCount: cached.attemptCount,
+        maxAttempts: cached.maxAttempts,
+        updatedAt: cached.updatedAt,
+        correlationId: cached.correlationId,
+        source: 'cache' as const,
+      };
+    }
+
+    const job = await this.repo.findStatusSummaryById(id);
+    if (!job) {
+      throw AppError.notFound('Job not found', 'JOB_NOT_FOUND');
+    }
+    this.assertOwnership(job.userId, actor);
+
+    const snapshot = {
+      jobId: job.id,
+      userId: job.userId,
+      status: job.status,
+      attemptCount: job.attemptCount,
+      maxAttempts: job.maxAttempts,
+      updatedAt: job.updatedAt.toISOString(),
+      correlationId: job.correlationId,
+    };
+
+    await jobStatusCache.set(snapshot);
+
+    return {
+      jobId: snapshot.jobId,
+      status: snapshot.status,
+      attemptCount: snapshot.attemptCount,
+      maxAttempts: snapshot.maxAttempts,
+      updatedAt: snapshot.updatedAt,
+      correlationId: snapshot.correlationId,
+      source: 'database' as const,
+    };
   }
 
   async listJobs(actor: AuthenticatedUser, query: ListJobsQuery) {
@@ -106,10 +177,20 @@ export class JobService {
     if (isDirectlyCancellable(existing.status)) {
       const cancelled = await this.repo.cancelConditionally(id);
       if (cancelled) {
+        await jobStatusCache.invalidate(id);
+        emitJobUpdatedEvent({
+          jobId: cancelled.id,
+          userId: cancelled.userId,
+          jobType: cancelled.jobType,
+          status: cancelled.status,
+          attemptCount: cancelled.attemptCount,
+          maxAttempts: cancelled.maxAttempts,
+          correlationId: cancelled.correlationId,
+          timestamp: cancelled.updatedAt.toISOString(),
+        });
         return { job: cancelled, cooperativeCancellation: false };
       }
 
-      // Re-fetch to distinguish concurrent transition to RUNNING vs terminal state.
       const latest = await this.repo.findById(id);
       if (!latest) {
         throw AppError.notFound('Job not found', 'JOB_NOT_FOUND');
@@ -117,6 +198,7 @@ export class JobService {
       if (latest.status === JobStatus.RUNNING) {
         const flagged = await this.repo.requestCooperativeCancellation(id);
         if (flagged) {
+          await jobStatusCache.invalidate(id);
           return { job: flagged, cooperativeCancellation: true };
         }
       }
@@ -134,6 +216,7 @@ export class JobService {
           'INVALID_STATE_TRANSITION',
         );
       }
+      await jobStatusCache.invalidate(id);
       return { job: flagged, cooperativeCancellation: true };
     }
 

@@ -1,17 +1,24 @@
+import crypto from 'crypto';
 import { AttemptStatus, JobStatus, Prisma } from '@prisma/client';
+import { jobStatusCache } from '../cache/job-status-cache';
+import { kafkaEnv } from '../config/kafka-env';
 import { prisma } from '../db/prisma';
 import { parseJobReadyEvent } from '../messaging/events';
 import { ConsumedMessageContext } from '../messaging/kafka.consumer';
-import { computeRetryDelayMs } from '../scheduler/scheduler.service';
+import { metrics } from '../observability/metrics';
+import { enqueueDlqOutboxEvent, enqueueJobStatusOutboxEvent } from '../outbox/outbox-events';
 import { logger } from '../utils/logger';
+import { computeRetryDelayMs } from '../utils/retry';
 import {
   createDefaultHandlerRegistry,
   JobHandlerError,
   JobHandlerRegistry,
 } from './handler.registry';
+import { LeaseHeartbeatManager } from './lease-heartbeat';
 
 interface ClaimedJobRow {
   id: string;
+  user_id: string;
   job_type: string;
   payload: Prisma.JsonValue;
   correlation_id: string;
@@ -46,7 +53,10 @@ async function runWithTimeout<T>(promise: Promise<T>, timeoutSeconds: number): P
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new ExecutionTimeoutError(timeoutSeconds)), timeoutSeconds * 1000);
+        timer = setTimeout(
+          () => reject(new ExecutionTimeoutError(timeoutSeconds)),
+          timeoutSeconds * 1000,
+        );
         timer.unref();
       }),
     ]);
@@ -57,25 +67,76 @@ async function runWithTimeout<T>(promise: Promise<T>, timeoutSeconds: number): P
   }
 }
 
+export interface WorkerExecutionOptions {
+  workerId: string;
+  leaseMs: number;
+  heartbeatIntervalMs?: number;
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
+  retryJitterRatio?: number;
+  jobStatusTopic?: string;
+  jobDlqTopic?: string;
+}
+
 export class WorkerExecutionService {
+  private readonly heartbeatIntervalMs: number;
+  private readonly retryJitterRatio: number;
+  private readonly jobStatusTopic: string;
+  private readonly jobDlqTopic: string;
+  private readonly activeHeartbeats = new Set<LeaseHeartbeatManager>();
+
   constructor(
-    private readonly options: {
-      workerId: string;
-      leaseMs: number;
-      retryBaseDelayMs: number;
-      retryMaxDelayMs: number;
-    },
+    private readonly options: WorkerExecutionOptions,
     private readonly registry: JobHandlerRegistry = createDefaultHandlerRegistry(),
-  ) {}
+  ) {
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ??
+      Math.max(1000, Math.min(15000, Math.floor(options.leaseMs / 3)));
+    this.retryJitterRatio = options.retryJitterRatio ?? 0.25;
+    this.jobStatusTopic = options.jobStatusTopic ?? kafkaEnv.KAFKA_JOB_STATUS_TOPIC;
+    this.jobDlqTopic = options.jobDlqTopic ?? kafkaEnv.KAFKA_JOB_DLQ_TOPIC;
+  }
 
   /**
-   * Atomically claims an eligible QUEUED job in PostgreSQL and records a RUNNING
-   * JobAttempt inside the same transaction. Never trusts Kafka payload as job state.
+   * Stops any active heartbeat timers during graceful shutdown.
+   */
+  stopAllHeartbeats(): void {
+    for (const hb of this.activeHeartbeats) {
+      hb.stop();
+    }
+    this.activeHeartbeats.clear();
+  }
+
+  /**
+   * Authoritative PostgreSQL lease renewal guarded by jobId, RUNNING status,
+   * lease_owner, and fencing_token.
+   */
+  async renewLease(params: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    newExpiresAt: Date;
+  }): Promise<boolean> {
+    const updatedCount = await prisma.$executeRaw`
+      UPDATE "jobs"
+      SET lease_expires_at = ${params.newExpiresAt},
+          updated_at = NOW()
+      WHERE id = ${params.jobId}::uuid
+        AND status = 'RUNNING'::"job_status"
+        AND lease_owner = ${params.workerId}
+        AND fencing_token = ${params.fencingToken}
+    `;
+    return updatedCount === 1;
+  }
+
+  /**
+   * Atomically claims an eligible QUEUED job in PostgreSQL, records a RUNNING
+   * JobAttempt, and enqueues a JOB_STATUS_CHANGED outbox event in the same transaction.
    */
   async claimJobForExecution(jobId: string): Promise<ClaimExecutionResult> {
     const leaseExpiresAt = new Date(Date.now() + this.options.leaseMs);
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx): Promise<ClaimExecutionResult> => {
       const claimedRows = await tx.$queryRaw<ClaimedJobRow[]>`
         UPDATE "jobs"
         SET status = 'RUNNING'::"job_status",
@@ -88,7 +149,7 @@ export class WorkerExecutionService {
         WHERE id = ${jobId}::uuid
           AND status = 'QUEUED'::"job_status"
           AND cancel_requested = false
-        RETURNING id, job_type, payload, correlation_id, attempt_count, max_attempts, timeout_seconds, fencing_token
+        RETURNING id, user_id, job_type, payload, correlation_id, attempt_count, max_attempts, timeout_seconds, fencing_token
       `;
 
       const claimed = claimedRows[0];
@@ -126,24 +187,38 @@ export class WorkerExecutionService {
         select: { id: true },
       });
 
+      await enqueueJobStatusOutboxEvent(tx, {
+        topic: this.jobStatusTopic,
+        jobId: claimed.id,
+        userId: claimed.user_id,
+        jobType: claimed.job_type,
+        status: JobStatus.RUNNING,
+        attemptCount: claimed.attempt_count,
+        maxAttempts: claimed.max_attempts,
+        correlationId: claimed.correlation_id,
+      });
+
       return {
         status: 'CLAIMED',
         job: claimed,
         attemptId: attempt.id,
       };
     });
+
+    if (result.status === 'CLAIMED') {
+      await jobStatusCache.invalidate(result.job.id);
+    }
+
+    return result;
   }
 
   /**
-   * Processes a single Kafka JOB_READY message using manual offset commits:
-   * 1. Parse & validate message schema (invalid message -> log & commit to avoid stalling partition).
-   * 2. Perform durable PostgreSQL claim or idempotent skip decision.
-   * 3. Commit Kafka offset strictly AFTER that durable DB decision (never hold open across long tasks).
-   * 4. Execute handler with timeout if claimed, then persist outcome using fenced update.
+   * Processes a single Kafka JOB_READY message using manual offset commits.
    */
   async handleKafkaMessage(ctx: ConsumedMessageContext): Promise<void> {
     const parsed = parseJobReadyEvent(ctx.value);
     if (!parsed.success) {
+      metrics.incrementCounter('worker_invalid_messages_total', 'Malformed Kafka job events skipped');
       logger.error('Invalid Kafka job event received; skipping and committing offset', {
         workerId: this.options.workerId,
         topic: ctx.topic,
@@ -167,11 +242,13 @@ export class WorkerExecutionService {
       offset: ctx.offset,
     });
 
-    // If PostgreSQL is unavailable here, this throws BEFORE commitOffset(),
-    // ensuring Kafka does NOT acknowledge the message prematurely.
+    // Throws BEFORE commitOffset() if PostgreSQL is unavailable.
     const claim = await this.claimJobForExecution(event.jobId);
 
     if (claim.status === 'SKIPPED') {
+      metrics.incrementCounter('worker_skipped_events_total', 'Duplicate or ineligible events skipped', {
+        reason: claim.reason,
+      });
       logger.info('Duplicate or ineligible job event detected; skipping safely', {
         workerId: this.options.workerId,
         eventId: event.eventId,
@@ -184,8 +261,7 @@ export class WorkerExecutionService {
       return;
     }
 
-    // Durable RUNNING claim + JobAttempt row are committed in PostgreSQL.
-    // Acknowledge offset now so long-running jobs do not trigger consumer rebalances.
+    // Durable RUNNING claim + JobAttempt row committed in PostgreSQL.
     await ctx.commitOffset();
 
     await this.executeClaimedJob(claim.job, claim.attemptId, event.eventId);
@@ -197,6 +273,10 @@ export class WorkerExecutionService {
     eventId: string,
   ): Promise<void> {
     const startedAtMs = Date.now();
+    metrics.incrementCounter('jobs_executed_total', 'Job executions started', {
+      jobType: job.job_type,
+    });
+
     logger.info('Job execution started', {
       workerId: this.options.workerId,
       jobId: job.id,
@@ -221,6 +301,24 @@ export class WorkerExecutionService {
       });
       return;
     }
+
+    const heartbeat = new LeaseHeartbeatManager({
+      jobId: job.id,
+      workerId: this.options.workerId,
+      fencingToken: job.fencing_token,
+      leaseMs: this.options.leaseMs,
+      heartbeatIntervalMs: this.heartbeatIntervalMs,
+      renewLeaseFn: (params) => this.renewLease(params),
+      onPresenceFn: () =>
+        jobStatusCache.recordWorkerHeartbeat(
+          this.options.workerId,
+          job.id,
+          Math.ceil(this.options.leaseMs / 1000),
+        ),
+    });
+
+    this.activeHeartbeats.add(heartbeat);
+    heartbeat.start();
 
     const payload =
       job.payload && typeof job.payload === 'object' && !Array.isArray(job.payload)
@@ -284,6 +382,9 @@ export class WorkerExecutionService {
         errorMessage,
         retryable: true,
       });
+    } finally {
+      heartbeat.stop();
+      this.activeHeartbeats.delete(heartbeat);
     }
   }
 
@@ -296,8 +397,6 @@ export class WorkerExecutionService {
     const { job, attemptId, durationMs, resultSummary } = params;
 
     const outcome = await prisma.$transaction(async (tx) => {
-      // Lock the job row with FOR UPDATE so recovery sweeper cannot interleave
-      // between reading fencing_token and committing COMPLETED under READ COMMITTED.
       const rows = await tx.$queryRaw<
         Array<{
           status: JobStatus;
@@ -353,10 +452,23 @@ export class WorkerExecutionService {
         },
       });
 
+      await enqueueJobStatusOutboxEvent(tx, {
+        topic: this.jobStatusTopic,
+        jobId: job.id,
+        userId: job.user_id,
+        jobType: job.job_type,
+        status: finalStatus,
+        attemptCount: job.attempt_count,
+        maxAttempts: job.max_attempts,
+        correlationId: job.correlation_id,
+        occurredAt: now,
+      });
+
       return { kind: finalStatus };
     });
 
     if (outcome.kind === 'STALE_LEASE') {
+      metrics.incrementCounter('worker_stale_writes_total', 'Stale worker finalizations rejected');
       logger.warn('Discarded stale worker completion write due to lost lease or fencing mismatch', {
         workerId: this.options.workerId,
         jobId: job.id,
@@ -364,6 +476,13 @@ export class WorkerExecutionService {
         fencingToken: job.fencing_token,
       });
       return;
+    }
+
+    await jobStatusCache.invalidate(job.id);
+    if (outcome.kind === JobStatus.COMPLETED) {
+      metrics.incrementCounter('jobs_completed_total', 'Jobs completed successfully', {
+        jobType: job.job_type,
+      });
     }
 
     logger.info(
@@ -396,8 +515,6 @@ export class WorkerExecutionService {
     const errorMessage = params.errorMessage.slice(0, 1000);
 
     const outcome = await prisma.$transaction(async (tx) => {
-      // Lock the job row with FOR UPDATE so recovery sweeper cannot interleave
-      // between reading fencing_token and committing failure/retry under READ COMMITTED.
       const rows = await tx.$queryRaw<
         Array<{
           status: JobStatus;
@@ -426,21 +543,61 @@ export class WorkerExecutionService {
       let newStatus: JobStatus;
       let nextRunAt: Date | null = null;
       let cancelledAt: Date | null = null;
+      let dlqEntryId: string | undefined;
 
       if (current.cancel_requested) {
         newStatus = JobStatus.CANCELLED;
         cancelledAt = now;
       } else if (retryable && job.attempt_count < job.max_attempts) {
-        // Basic retry scheduling via PostgreSQL (Day 5 adds jitter & DEAD_LETTERED/DLQ routing).
+        // Retry with bounded exponential backoff + jitter persisted in PostgreSQL.
         newStatus = JobStatus.SCHEDULED;
         const delayMs = computeRetryDelayMs(
           job.attempt_count,
           this.options.retryBaseDelayMs,
           this.options.retryMaxDelayMs,
+          { jitterRatio: this.retryJitterRatio },
         );
         nextRunAt = new Date(Date.now() + delayMs);
       } else {
-        newStatus = JobStatus.FAILED;
+        // Non-retryable or exhausted attempts -> atomically record DEAD_LETTERED
+        // alongside durable dlq_entries row + job.dlq outbox event.
+        newStatus = JobStatus.DEAD_LETTERED;
+        dlqEntryId = crypto.randomUUID();
+
+        await tx.dlqEntry.create({
+          data: {
+            id: dlqEntryId,
+            jobId: job.id,
+            attemptNumber: job.attempt_count,
+            workerId: this.options.workerId,
+            errorCode,
+            errorMessage,
+            correlationId: job.correlation_id,
+            snapshot: {
+              jobType: job.job_type,
+              attemptCount: job.attempt_count,
+              maxAttempts: job.max_attempts,
+              retryable,
+              attemptStatus,
+              durationMs,
+            },
+            quarantinedAt: now,
+          },
+        });
+
+        await enqueueDlqOutboxEvent(tx, {
+          topic: this.jobDlqTopic,
+          dlqEntryId,
+          jobId: job.id,
+          userId: job.user_id,
+          jobType: job.job_type,
+          attemptNumber: job.attempt_count,
+          workerId: this.options.workerId,
+          errorCode,
+          errorMessage,
+          correlationId: job.correlation_id,
+          quarantinedAt: now,
+        });
       }
 
       await tx.jobAttempt.update({
@@ -467,10 +624,23 @@ export class WorkerExecutionService {
         },
       });
 
-      return { kind: newStatus, nextRunAt };
+      await enqueueJobStatusOutboxEvent(tx, {
+        topic: this.jobStatusTopic,
+        jobId: job.id,
+        userId: job.user_id,
+        jobType: job.job_type,
+        status: newStatus,
+        attemptCount: job.attempt_count,
+        maxAttempts: job.max_attempts,
+        correlationId: job.correlation_id,
+        occurredAt: now,
+      });
+
+      return { kind: newStatus, nextRunAt, dlqEntryId };
     });
 
     if (outcome.kind === 'STALE_LEASE') {
+      metrics.incrementCounter('worker_stale_writes_total', 'Stale worker finalizations rejected');
       logger.warn('Discarded stale worker failure write due to lost lease or fencing mismatch', {
         workerId: this.options.workerId,
         jobId: job.id,
@@ -480,19 +650,38 @@ export class WorkerExecutionService {
       return;
     }
 
-    logger.error('Job execution failed', {
-      workerId: this.options.workerId,
-      jobId: job.id,
-      jobType: job.job_type,
-      attemptId,
-      attemptNumber: job.attempt_count,
-      errorCode,
-      errorMessage,
-      retryable,
-      newStatus: outcome.kind,
-      nextRunAt: outcome.nextRunAt?.toISOString() ?? null,
-      durationMs,
-      correlationId: job.correlation_id,
-    });
+    await jobStatusCache.invalidate(job.id);
+    if (outcome.kind === JobStatus.SCHEDULED) {
+      metrics.incrementCounter('jobs_retried_total', 'Jobs scheduled for retry', {
+        jobType: job.job_type,
+        errorCode,
+      });
+    } else if (outcome.kind === JobStatus.DEAD_LETTERED) {
+      metrics.incrementCounter('jobs_dead_lettered_total', 'Jobs routed to Dead Letter Queue', {
+        jobType: job.job_type,
+        errorCode,
+      });
+    }
+
+    logger.error(
+      outcome.kind === JobStatus.DEAD_LETTERED
+        ? 'Job execution failed permanently and routed to DLQ via outbox'
+        : 'Job execution failed; scheduled retry',
+      {
+        workerId: this.options.workerId,
+        jobId: job.id,
+        jobType: job.job_type,
+        attemptId,
+        attemptNumber: job.attempt_count,
+        errorCode,
+        errorMessage,
+        retryable,
+        newStatus: outcome.kind,
+        nextRunAt: outcome.nextRunAt?.toISOString() ?? null,
+        dlqEntryId: outcome.dlqEntryId ?? null,
+        durationMs,
+        correlationId: job.correlation_id,
+      },
+    );
   }
 }

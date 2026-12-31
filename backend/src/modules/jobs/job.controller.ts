@@ -41,6 +41,14 @@ export async function getJob(req: Request, res: Response): Promise<void> {
   res.status(200).json({ job });
 }
 
+export async function getJobStatus(req: Request, res: Response): Promise<void> {
+  if (!req.user) {
+    throw AppError.unauthorized();
+  }
+  const status = await jobService.getJobStatusSnapshot(req.user, req.params.id);
+  res.status(200).json(status);
+}
+
 export async function listJobs(req: Request, res: Response): Promise<void> {
   if (!req.user) {
     throw AppError.unauthorized();

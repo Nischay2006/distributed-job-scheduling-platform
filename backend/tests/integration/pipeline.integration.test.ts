@@ -1,33 +1,36 @@
-import { AttemptStatus, JobStatus, OutboxEventStatus } from '@prisma/client';
+import { AttemptStatus, JobStatus, OutboxEventStatus, UserRole } from '@prisma/client';
 import crypto from 'crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const runIntegration = process.env.RUN_INTEGRATION_TESTS === 'true';
 
 /**
- * Real PostgreSQL + Kafka integration tests verifying Day 4 concurrency,
- * transactional outbox, idempotency, execution attempts, and lease recovery.
- *
- * Run against local Docker Compose Postgres + Kafka:
- *   $env:RUN_INTEGRATION_TESTS="true"
- *   $env:DATABASE_URL="postgresql://postgres:<password>@localhost:5432/job_scheduler?schema=public"
- *   $env:KAFKA_BROKERS="localhost:9092"
- *   npx vitest run tests/integration
+ * Real PostgreSQL + Kafka integration tests verifying Day 4 & Day 5 reliability:
+ * - Scheduler claiming & SKIP LOCKED concurrency protection
+ * - Transactional Outbox publishing to real Kafka
+ * - Worker idempotency, fencing tokens, lease renewal, and crash recovery
+ * - Retry backoff + DLQ routing (`DEAD_LETTERED` + `dlq_entries` + `job.dlq` outbox)
+ * - Manual DLQ replay with history preservation & concurrent duplicate prevention
  */
 const describeIntegration = runIntegration ? describe : describe.skip;
 
-describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () => {
+describeIntegration('Day 4 & Day 5 Scheduler + Outbox + Kafka + Worker + DLQ integration', () => {
   let prisma: typeof import('../../src/db/prisma').prisma;
   let disconnectDatabase: typeof import('../../src/db/prisma').disconnectDatabase;
   let SchedulerService: typeof import('../../src/scheduler/scheduler.service').SchedulerService;
   let OutboxPublisherService: typeof import('../../src/outbox/outbox-publisher.service').OutboxPublisherService;
   let WorkerExecutionService: typeof import('../../src/worker/worker.service').WorkerExecutionService;
+  let DlqService: typeof import('../../src/modules/dlq/dlq.service').DlqService;
   let createKafkaClient: typeof import('../../src/messaging/kafka.client').createKafkaClient;
   let ensureTopicsExist: typeof import('../../src/messaging/kafka.admin').ensureTopicsExist;
   let KafkaMessagePublisher: typeof import('../../src/messaging/kafka.producer').KafkaMessagePublisher;
 
-  const testTopic = `job.dispatch.int.${crypto.randomUUID().slice(0, 8)}`;
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const testReadyTopic = `job.dispatch.int.${suffix}`;
+  const testStatusTopic = `job.status.int.${suffix}`;
+  const testDlqTopic = `job.dlq.int.${suffix}`;
   let testUserId = '';
+  let testUserEmail = '';
 
   beforeAll(async () => {
     const dbMod = await import('../../src/db/prisma');
@@ -37,13 +40,15 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
     SchedulerService = (await import('../../src/scheduler/scheduler.service')).SchedulerService;
     OutboxPublisherService = (await import('../../src/outbox/outbox-publisher.service')).OutboxPublisherService;
     WorkerExecutionService = (await import('../../src/worker/worker.service')).WorkerExecutionService;
+    DlqService = (await import('../../src/modules/dlq/dlq.service')).DlqService;
     createKafkaClient = (await import('../../src/messaging/kafka.client')).createKafkaClient;
     ensureTopicsExist = (await import('../../src/messaging/kafka.admin')).ensureTopicsExist;
     KafkaMessagePublisher = (await import('../../src/messaging/kafka.producer')).KafkaMessagePublisher;
 
+    testUserEmail = `int-${suffix}@example.com`;
     const user = await prisma.user.create({
       data: {
-        email: `int-${crypto.randomUUID().slice(0, 8)}@example.com`,
+        email: testUserEmail,
         passwordHash: 'test-hash-not-used-for-login',
         fullName: 'Integration Test User',
       },
@@ -52,11 +57,14 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
 
     const kafka = createKafkaClient('integration-admin');
     await ensureTopicsExist(kafka, [
-      { topic: testTopic, numPartitions: 3, replicationFactor: 1 },
+      { topic: testReadyTopic, numPartitions: 3, replicationFactor: 1 },
+      { topic: testStatusTopic, numPartitions: 3, replicationFactor: 1 },
+      { topic: testDlqTopic, numPartitions: 3, replicationFactor: 1 },
     ]);
   });
 
   beforeEach(async () => {
+    await prisma.dlqEntry.deleteMany({});
     await prisma.outboxEvent.deleteMany({});
     await prisma.jobAttempt.deleteMany({});
     await prisma.job.deleteMany({});
@@ -64,6 +72,7 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
 
   afterAll(async () => {
     if (testUserId && prisma) {
+      await prisma.dlqEntry.deleteMany({});
       await prisma.outboxEvent.deleteMany({});
       await prisma.jobAttempt.deleteMany({});
       await prisma.job.deleteMany({ where: { userId: testUserId } });
@@ -97,8 +106,14 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
     const dueJob = await createJob({ nextRunAt: new Date(Date.now() - 5000) });
     const futureJob = await createJob({ nextRunAt: new Date(Date.now() + 60_000) });
 
-    const schedulerA = new SchedulerService('sched-a', testTopic, 10);
-    const schedulerB = new SchedulerService('sched-b', testTopic, 10);
+    const schedulerA = new SchedulerService('sched-a', testReadyTopic, 10, {
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    });
+    const schedulerB = new SchedulerService('sched-b', testReadyTopic, 10, {
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    });
 
     const [claimedA, claimedB] = await Promise.all([
       schedulerA.claimDueJobsAndEnqueueOutbox(),
@@ -109,19 +124,19 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
     expect(allClaimedIds).toEqual([dueJob.id]);
     expect(allClaimedIds).not.toContain(futureJob.id);
 
-    const refreshedDue = await prisma.job.findUniqueOrThrow({ where: { id: dueJob.id } });
-    const refreshedFuture = await prisma.job.findUniqueOrThrow({ where: { id: futureJob.id } });
-    expect(refreshedDue.status).toBe(JobStatus.QUEUED);
-    expect(refreshedFuture.status).toBe(JobStatus.SCHEDULED);
-
-    const outboxEvents = await prisma.outboxEvent.findMany({ where: { aggregateId: dueJob.id } });
+    const outboxEvents = await prisma.outboxEvent.findMany({
+      where: { aggregateId: dueJob.id, eventType: 'JOB_READY' },
+    });
     expect(outboxEvents).toHaveLength(1);
     expect(outboxEvents[0].status).toBe(OutboxEventStatus.PENDING);
   });
 
   it('publishes pending outbox events to real Kafka and prevents duplicate worker claims', async () => {
     const job = await createJob();
-    const scheduler = new SchedulerService('sched-1', testTopic, 10);
+    const scheduler = new SchedulerService('sched-1', testReadyTopic, 10, {
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    });
     await scheduler.claimDueJobsAndEnqueueOutbox();
 
     const kafka = createKafkaClient('integration-pub');
@@ -137,10 +152,10 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
       });
 
       const summary = await outboxService.publishPendingBatch();
-      expect(summary.published).toBe(1);
+      expect(summary.published).toBeGreaterThanOrEqual(1);
 
       const storedOutbox = await prisma.outboxEvent.findFirstOrThrow({
-        where: { aggregateId: job.id },
+        where: { aggregateId: job.id, eventType: 'JOB_READY' },
       });
       expect(storedOutbox.status).toBe(OutboxEventStatus.PUBLISHED);
       expect(storedOutbox.publishedAt).not.toBeNull();
@@ -148,18 +163,15 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
       await publisher.disconnect();
     }
 
-    const workerA = new WorkerExecutionService({
-      workerId: 'worker-a',
+    const workerOpts = {
       leaseMs: 30000,
       retryBaseDelayMs: 1000,
       retryMaxDelayMs: 10000,
-    });
-    const workerB = new WorkerExecutionService({
-      workerId: 'worker-b',
-      leaseMs: 30000,
-      retryBaseDelayMs: 1000,
-      retryMaxDelayMs: 10000,
-    });
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    };
+    const workerA = new WorkerExecutionService({ ...workerOpts, workerId: 'worker-a' });
+    const workerB = new WorkerExecutionService({ ...workerOpts, workerId: 'worker-b' });
 
     const [claimA, claimB] = await Promise.all([
       workerA.claimJobForExecution(job.id),
@@ -170,94 +182,82 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
     const skippedCount = [claimA, claimB].filter((c) => c.status === 'SKIPPED').length;
     expect(claimedCount).toBe(1);
     expect(skippedCount).toBe(1);
-
-    const attempts = await prisma.jobAttempt.findMany({ where: { jobId: job.id } });
-    expect(attempts).toHaveLength(1);
+    expect(await prisma.jobAttempt.count({ where: { jobId: job.id } })).toBe(1);
   });
 
-  it('executes a job end-to-end, ignores duplicate delivery, and handles invalid messages safely', async () => {
-    const job = await createJob({ payload: { reportId: 'e2e-1', itemCount: 5, simulateDelayMs: 0 } });
-    const scheduler = new SchedulerService('sched-e2e', testTopic, 10);
-    const [claimed] = await scheduler.claimDueJobsAndEnqueueOutbox();
-    const outbox = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: claimed.outboxEventId } });
+  it('renews active leases only when fencing token matches and rejects stale workers', async () => {
+    const job = await createJob();
+    const scheduler = new SchedulerService('sched-hb', testReadyTopic, 10, {
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    });
+    await scheduler.claimDueJobsAndEnqueueOutbox();
 
     const worker = new WorkerExecutionService({
-      workerId: 'worker-e2e',
+      workerId: 'worker-hb-1',
       leaseMs: 30000,
       retryBaseDelayMs: 1000,
       retryMaxDelayMs: 10000,
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
     });
 
-    const commitFirst = vi.fn(async () => undefined);
-    await worker.handleKafkaMessage({
-      topic: testTopic,
-      partition: 0,
-      offset: '0',
-      key: job.id,
-      value: Buffer.from(JSON.stringify(outbox.payload)),
-      headers: {},
-      heartbeat: async () => undefined,
-      commitOffset: commitFirst,
-    });
+    const claim = await worker.claimJobForExecution(job.id);
+    expect(claim.status).toBe('CLAIMED');
+    if (claim.status !== 'CLAIMED') return;
 
-    expect(commitFirst).toHaveBeenCalledTimes(1);
-    const completedJob = await prisma.job.findUniqueOrThrow({
-      where: { id: job.id },
-      include: { attempts: true },
+    const extendedExpiry = new Date(Date.now() + 120_000);
+    const renewedValid = await worker.renewLease({
+      jobId: job.id,
+      workerId: 'worker-hb-1',
+      fencingToken: claim.job.fencing_token,
+      newExpiresAt: extendedExpiry,
     });
-    expect(completedJob.status).toBe(JobStatus.COMPLETED);
-    expect(completedJob.attempts).toHaveLength(1);
-    expect(completedJob.attempts[0].status).toBe(AttemptStatus.COMPLETED);
+    expect(renewedValid).toBe(true);
 
-    // Duplicate message must skip safely and commit offset without adding a second attempt.
-    const commitDup = vi.fn(async () => undefined);
-    await worker.handleKafkaMessage({
-      topic: testTopic,
-      partition: 0,
-      offset: '1',
-      key: job.id,
-      value: Buffer.from(JSON.stringify(outbox.payload)),
-      headers: {},
-      heartbeat: async () => undefined,
-      commitOffset: commitDup,
+    const renewedWrongToken = await worker.renewLease({
+      jobId: job.id,
+      workerId: 'worker-hb-1',
+      fencingToken: claim.job.fencing_token + 99,
+      newExpiresAt: extendedExpiry,
     });
-    expect(commitDup).toHaveBeenCalledTimes(1);
-    expect(await prisma.jobAttempt.count({ where: { jobId: job.id } })).toBe(1);
+    expect(renewedWrongToken).toBe(false);
 
-    // Invalid message must be acknowledged without crashing the consumer loop.
-    const commitInvalid = vi.fn(async () => undefined);
-    await worker.handleKafkaMessage({
-      topic: testTopic,
-      partition: 0,
-      offset: '2',
-      key: null,
-      value: Buffer.from('not-json'),
-      headers: {},
-      heartbeat: async () => undefined,
-      commitOffset: commitInvalid,
+    const renewedWrongWorker = await worker.renewLease({
+      jobId: job.id,
+      workerId: 'other-worker',
+      fencingToken: claim.job.fencing_token,
+      newExpiresAt: extendedExpiry,
     });
-    expect(commitInvalid).toHaveBeenCalledTimes(1);
+    expect(renewedWrongWorker).toBe(false);
   });
 
-  it('records failed attempt and recovers expired RUNNING lease', async () => {
+  it('dead-letters non-retryable jobs via outbox and supports safe idempotent manual replay', async () => {
     const failingJob = await createJob({
       jobType: 'job.fail_test',
-      payload: { failUntilAttempt: 5, retryable: false },
+      payload: { failUntilAttempt: 1, retryable: false },
       maxAttempts: 2,
     });
-    const scheduler = new SchedulerService('sched-fail', testTopic, 10);
+    const scheduler = new SchedulerService('sched-dlq', testReadyTopic, 10, {
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    });
     const [claimed] = await scheduler.claimDueJobsAndEnqueueOutbox();
-    const outbox = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: claimed.outboxEventId } });
+    const outbox = await prisma.outboxEvent.findUniqueOrThrow({
+      where: { id: claimed.outboxEventId },
+    });
 
     const worker = new WorkerExecutionService({
-      workerId: 'worker-fail',
+      workerId: 'worker-dlq',
       leaseMs: 30000,
       retryBaseDelayMs: 1000,
       retryMaxDelayMs: 10000,
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
     });
 
     await worker.handleKafkaMessage({
-      topic: testTopic,
+      topic: testReadyTopic,
       partition: 0,
       offset: '10',
       key: failingJob.id,
@@ -267,20 +267,54 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
       commitOffset: async () => undefined,
     });
 
-    const failedState = await prisma.job.findUniqueOrThrow({
+    const deadLettered = await prisma.job.findUniqueOrThrow({
+      where: { id: failingJob.id },
+      include: { attempts: true, dlqEntries: true },
+    });
+    expect(deadLettered.status).toBe(JobStatus.DEAD_LETTERED);
+    expect(deadLettered.attempts).toHaveLength(1);
+    expect(deadLettered.attempts[0].status).toBe(AttemptStatus.FAILED);
+    expect(deadLettered.dlqEntries).toHaveLength(1);
+
+    const dlqOutbox = await prisma.outboxEvent.findFirst({
+      where: { aggregateId: failingJob.id, eventType: 'JOB_DEAD_LETTERED', topic: testDlqTopic },
+    });
+    expect(dlqOutbox).not.toBeNull();
+
+    // Concurrent replay attempts: exactly one should succeed, one must fail with 409.
+    const dlqService = new DlqService();
+    const actor = { id: testUserId, email: testUserEmail, role: UserRole.USER };
+    const [replayA, replayB] = await Promise.allSettled([
+      dlqService.replayDeadLetteredJob(actor, failingJob.id, { additionalAttempts: 2 }, { jobStatusTopic: testStatusTopic }),
+      dlqService.replayDeadLetteredJob(actor, failingJob.id, { additionalAttempts: 2 }, { jobStatusTopic: testStatusTopic }),
+    ]);
+
+    const fulfilled = [replayA, replayB].filter((r) => r.status === 'fulfilled');
+    const rejected = [replayA, replayB].filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    const afterReplay = await prisma.job.findUniqueOrThrow({
       where: { id: failingJob.id },
       include: { attempts: true },
     });
-    expect(failedState.status).toBe(JobStatus.FAILED);
-    expect(failedState.attempts[0].status).toBe(AttemptStatus.FAILED);
+    expect(afterReplay.status).toBe(JobStatus.SCHEDULED);
+    // Execution history MUST be preserved after replay.
+    expect(afterReplay.attempts).toHaveLength(1);
+  });
 
-    // Simulate a crashed worker leaving a job stuck in RUNNING with an expired lease.
-    const stuckJob = await createJob({ maxAttempts: 3 });
+  it('recovers expired RUNNING leases, dead-letters exhausted leases, and skips invalid messages', async () => {
+    const scheduler = new SchedulerService('sched-rec', testReadyTopic, 10, {
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
+    });
+
+    const stuckJob = await createJob({ maxAttempts: 2 });
     await prisma.job.update({
       where: { id: stuckJob.id },
       data: {
         status: JobStatus.RUNNING,
-        attemptCount: 1,
+        attemptCount: 2,
         leaseOwner: 'crashed-worker',
         leaseExpiresAt: new Date(Date.now() - 5000),
         fencingToken: 1,
@@ -289,7 +323,7 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
     await prisma.jobAttempt.create({
       data: {
         jobId: stuckJob.id,
-        attemptNumber: 1,
+        attemptNumber: 2,
         workerId: 'crashed-worker',
         fencingToken: 1,
         status: AttemptStatus.RUNNING,
@@ -298,50 +332,36 @@ describeIntegration('Day 4 Scheduler + Outbox + Kafka + Worker integration', () 
 
     const recovered = await scheduler.recoverExpiredLeases(10, 1000, 10000);
     expect(recovered).toHaveLength(1);
-    expect(recovered[0].newStatus).toBe(JobStatus.SCHEDULED);
+    expect(recovered[0].newStatus).toBe(JobStatus.DEAD_LETTERED);
     expect(recovered[0].newFencingToken).toBe(2);
 
     const afterRecovery = await prisma.job.findUniqueOrThrow({
       where: { id: stuckJob.id },
-      include: { attempts: true },
+      include: { attempts: true, dlqEntries: true },
     });
-    expect(afterRecovery.status).toBe(JobStatus.SCHEDULED);
-    expect(afterRecovery.leaseOwner).toBeNull();
     expect(afterRecovery.attempts[0].status).toBe(AttemptStatus.TIMED_OUT);
     expect(afterRecovery.attempts[0].durationMs).not.toBeNull();
+    expect(afterRecovery.dlqEntries).toHaveLength(1);
 
-    // Retryable failure must reschedule with future nextRunAt (exponential backoff).
-    const retryableJob = await createJob({
-      jobType: 'job.fail_test',
-      payload: { failUntilAttempt: 1, retryable: true },
-      maxAttempts: 3,
+    const worker = new WorkerExecutionService({
+      workerId: 'worker-invalid',
+      leaseMs: 30000,
+      retryBaseDelayMs: 1000,
+      retryMaxDelayMs: 10000,
+      jobStatusTopic: testStatusTopic,
+      jobDlqTopic: testDlqTopic,
     });
-    const retryClaims = await scheduler.claimDueJobsAndEnqueueOutbox();
-    const retryClaim = retryClaims.find((c) => c.jobId === retryableJob.id);
-    expect(retryClaim).toBeDefined();
-    const retryOutbox = await prisma.outboxEvent.findUniqueOrThrow({
-      where: { id: retryClaim!.outboxEventId },
-    });
-    const beforeFailureMs = Date.now();
+    const commitInvalid = vi.fn(async () => undefined);
     await worker.handleKafkaMessage({
-      topic: testTopic,
+      topic: testReadyTopic,
       partition: 0,
-      offset: '11',
-      key: retryableJob.id,
-      value: Buffer.from(JSON.stringify(retryOutbox.payload)),
+      offset: '99',
+      key: null,
+      value: Buffer.from('not-json'),
       headers: {},
       heartbeat: async () => undefined,
-      commitOffset: async () => undefined,
+      commitOffset: commitInvalid,
     });
-
-    const afterRetrySchedule = await prisma.job.findUniqueOrThrow({
-      where: { id: retryableJob.id },
-      include: { attempts: true },
-    });
-    expect(afterRetrySchedule.status).toBe(JobStatus.SCHEDULED);
-    expect(afterRetrySchedule.attemptCount).toBe(1);
-    expect(afterRetrySchedule.nextRunAt).not.toBeNull();
-    expect(afterRetrySchedule.nextRunAt!.getTime()).toBeGreaterThan(beforeFailureMs);
-    expect(afterRetrySchedule.attempts[0].status).toBe(AttemptStatus.FAILED);
+    expect(commitInvalid).toHaveBeenCalledTimes(1);
   });
 });

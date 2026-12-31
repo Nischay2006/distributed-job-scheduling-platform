@@ -1,6 +1,7 @@
 import { MessagePublisher } from '../messaging/kafka.producer';
+import { metrics } from '../observability/metrics';
 import { logger } from '../utils/logger';
-import { computeRetryDelayMs } from '../scheduler/scheduler.service';
+import { computeRetryDelayMs } from '../utils/retry';
 import { OutboxRepository, outboxRepository } from './outbox.repository';
 
 export interface OutboxPublishSummary {
@@ -63,6 +64,10 @@ export class OutboxPublisherService {
         // Mark PUBLISHED strictly AFTER Kafka broker acknowledgment.
         const updated = await this.repo.markPublished(event.id, this.options.publisherId);
         published += 1;
+        metrics.incrementCounter('outbox_events_published_total', 'Outbox events published to Kafka', {
+          topic: event.topic,
+          eventType: event.event_type,
+        });
 
         logger.info('Outbox event published to Kafka', {
           publisherId: this.options.publisherId,
@@ -90,6 +95,10 @@ export class OutboxPublisherService {
           publisherId: this.options.publisherId,
           errorMessage: message,
           nextRetryAt,
+        });
+        metrics.incrementCounter('outbox_events_failed_total', 'Outbox event publish failures', {
+          topic: event.topic,
+          eventType: event.event_type,
         });
 
         logger.error('Failed to publish outbox event; scheduled retry', {
