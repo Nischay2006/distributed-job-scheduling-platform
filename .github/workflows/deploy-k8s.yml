@@ -1,0 +1,88 @@
+name: Deploy to Kubernetes (EKS)
+
+# Manual trigger only so no automatic cloud deployment runs without explicit approval and credentials.
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Immutable image tag to deploy (e.g., sha-abc1234)"
+        required: true
+        type: string
+      environment:
+        description: "Target GitHub Environment"
+        required: true
+        type: choice
+        default: "staging"
+        options:
+          - staging
+          - production
+
+permissions:
+  id-token: write # Enables AWS IAM OIDC federation (no long-lived static AWS keys)
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required deployment configuration
+        env:
+          AWS_ROLE_TO_ASSUME: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+        run: |
+          if [ -z "$AWS_ROLE_TO_ASSUME" ] || [ -z "$AWS_REGION" ] || [ -z "$EKS_CLUSTER_NAME" ]; then
+            echo "Deployment skipped: configure AWS_ROLE_TO_ASSUME (secret), AWS_REGION (var), and EKS_CLUSTER_NAME (var) before running."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Configure kubeconfig for EKS cluster
+        run: |
+          aws eks update-kubeconfig \
+            --name "${{ vars.EKS_CLUSTER_NAME }}" \
+            --region "${{ vars.AWS_REGION }}"
+
+      - name: Normalize lowercase repository name
+        id: repo
+        run: |
+          echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Render manifests (dry-run validation)
+        run: |
+          kubectl kustomize k8s/ > /tmp/rendered.yaml
+          kubectl apply --dry-run=client -f /tmp/rendered.yaml
+
+      - name: Apply Kubernetes manifests and pin immutable image tags
+        run: |
+          # Exclude 02-secret.example.yaml in production; manage Secrets via AWS Secrets Manager / ESO.
+          BACKEND_IMAGE="ghcr.io/${{ steps.repo.outputs.name }}-backend:${{ inputs.image_tag }}"
+          FRONTEND_IMAGE="ghcr.io/${{ steps.repo.outputs.name }}-frontend:${{ inputs.image_tag }}"
+
+          kubectl apply -f k8s/00-namespace.yaml
+          kubectl apply -f k8s/01-configmap.yaml
+          kubectl apply -f k8s/10-backend.yaml -f k8s/11-frontend.yaml -f k8s/12-scheduler.yaml -f k8s/13-outbox-publisher.yaml -f k8s/14-worker.yaml -f k8s/20-hpa.yaml
+
+          kubectl -n job-scheduler set image deployment/job-scheduler-backend backend="${BACKEND_IMAGE}"
+          kubectl -n job-scheduler set image deployment/job-scheduler-scheduler scheduler="${BACKEND_IMAGE}"
+          kubectl -n job-scheduler set image deployment/job-scheduler-outbox-publisher outbox-publisher="${BACKEND_IMAGE}"
+          kubectl -n job-scheduler set image deployment/job-scheduler-worker worker="${BACKEND_IMAGE}"
+          kubectl -n job-scheduler set image deployment/job-scheduler-frontend frontend="${FRONTEND_IMAGE}"
+
+      - name: Wait for rolling deployments
+        run: |
+          kubectl -n job-scheduler rollout status deployment/job-scheduler-backend --timeout=180s
+          kubectl -n job-scheduler rollout status deployment/job-scheduler-scheduler --timeout=180s
+          kubectl -n job-scheduler rollout status deployment/job-scheduler-outbox-publisher --timeout=180s
+          kubectl -n job-scheduler rollout status deployment/job-scheduler-worker --timeout=180s
+          kubectl -n job-scheduler rollout status deployment/job-scheduler-frontend --timeout=180s
