@@ -1,0 +1,117 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: job-scheduler
+
+# Sibling reference (../k8s) avoids Kustomize cycle detection.
+resources:
+  - ../k8s
+  - postgres.yaml
+  - redis.yaml
+  - kafka.yaml
+
+# Local overlay uses images built on your machine (no GHCR auth or AWS cost needed).
+images:
+  - name: ghcr.io/nischay2006/distributed-job-scheduling-platform-backend
+    newName: job-scheduler-backend
+    newTag: local
+  - name: ghcr.io/nischay2006/distributed-job-scheduling-platform-frontend
+    newName: job-scheduler-frontend
+    newTag: local
+
+patches:
+  # Prevent the placeholder template secret from overwriting your real local secret on re-apply.
+  - target:
+      kind: Secret
+      name: job-scheduler-secrets
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: job-scheduler-secrets
+
+  - target:
+      kind: ConfigMap
+      name: job-scheduler-config
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: job-scheduler-config
+      data:
+        NODE_ENV: "development"
+        CORS_ORIGIN: "http://localhost:5173"
+        KAFKA_BROKERS: "kafka:9092"
+        KAFKA_JOB_READY_PARTITIONS: "3"
+        KAFKA_REPLICATION_FACTOR: "1"
+        KAFKA_PROVISION_TOPICS: "true"
+
+  # Keep backend at 1 replica locally (until @socket.io/redis-adapter is added).
+  - target:
+      kind: Deployment
+      name: job-scheduler-backend
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: job-scheduler-backend
+      spec:
+        replicas: 1
+
+  # Scale down background services for lightweight local RAM usage while keeping 2 workers.
+  - target:
+      kind: Deployment
+      name: job-scheduler-scheduler
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: job-scheduler-scheduler
+      spec:
+        replicas: 1
+
+  - target:
+      kind: Deployment
+      name: job-scheduler-outbox-publisher
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: job-scheduler-outbox-publisher
+      spec:
+        replicas: 1
+
+  - target:
+      kind: Deployment
+      name: job-scheduler-worker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: job-scheduler-worker
+      spec:
+        replicas: 2
+
+  - target:
+      kind: Deployment
+      name: job-scheduler-frontend
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: job-scheduler-frontend
+      spec:
+        replicas: 1
+
+  # Local overlay allows 1 backend replica cleanly.
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: job-scheduler-backend-hpa
+    patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: job-scheduler-backend-hpa
+      spec:
+        minReplicas: 1
+        maxReplicas: 2
