@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-scheduler-scheduler
+  namespace: job-scheduler
+  labels:
+    app: job-scheduler-scheduler
+    app.kubernetes.io/part-of: distributed-job-scheduling-platform
+spec:
+  # Safe to run 2+ replicas because due-job claiming & lease recovery use FOR UPDATE SKIP LOCKED.
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: job-scheduler-scheduler
+  template:
+    metadata:
+      labels:
+        app: job-scheduler-scheduler
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9101"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      restartPolicy: Always
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: scheduler
+          image: ghcr.io/nischay2006/distributed-job-scheduling-platform-backend:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/scheduler.server.js"]
+          ports:
+            - name: metrics
+              containerPort: 9101
+          envFrom:
+            - configMapRef:
+                name: job-scheduler-config
+          # Least privilege: intentionally omits JWT_SECRET.
+          env:
+            - name: SERVICE_NAME
+              value: "job-scheduler-scheduler"
+            - name: METRICS_PORT
+              value: "9101"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: job-scheduler-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: job-scheduler-secrets
+                  key: REDIS_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "192Mi"
+            limits:
+              cpu: "400m"
+              memory: "384Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3

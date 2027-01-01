@@ -1,0 +1,17 @@
+# Example PersistentVolumeClaim for optional self-hosted stateful workloads or local testing.
+# Production recommendation: use managed Amazon RDS (PostgreSQL), Amazon MSK (Kafka),
+# and Amazon ElastiCache (Redis) rather than single-node in-cluster PVCs.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: job-scheduler-postgres-pvc
+  namespace: job-scheduler
+  labels:
+    app.kubernetes.io/component: postgres-optional
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  # Leave storageClassName unset to use the cluster default (e.g. gp3 on EKS, standard on kind/minikube).

@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-scheduler-worker
+  namespace: job-scheduler
+  labels:
+    app: job-scheduler-worker
+    app.kubernetes.io/part-of: distributed-job-scheduling-platform
+spec:
+  # Effective parallelism is bounded by Kafka job.dispatch partition count (set to 6 in ConfigMap).
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: job-scheduler-worker
+  template:
+    metadata:
+      labels:
+        app: job-scheduler-worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9103"
+        prometheus.io/path: "/metrics"
+    spec:
+      # Gives workers time to stop polling Kafka, clear heartbeat timers, and finish clean disconnect.
+      terminationGracePeriodSeconds: 30
+      restartPolicy: Always
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/nischay2006/distributed-job-scheduling-platform-backend:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/worker.server.js"]
+          ports:
+            - name: metrics
+              containerPort: 9103
+          envFrom:
+            - configMapRef:
+                name: job-scheduler-config
+          # Least privilege: intentionally omits JWT_SECRET.
+          env:
+            - name: SERVICE_NAME
+              value: "job-scheduler-worker"
+            - name: METRICS_PORT
+              value: "9103"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: job-scheduler-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: job-scheduler-secrets
+                  key: REDIS_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "150m"
+              memory: "256Mi"
+            limits:
+              cpu: "750m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
