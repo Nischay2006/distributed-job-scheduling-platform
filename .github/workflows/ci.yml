@@ -14,17 +14,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+
+  # ==========================================
+  # BACKEND VALIDATION
+  # ==========================================
   backend:
     name: Backend (Validate, Typecheck, Build, Test)
     runs-on: ubuntu-latest
+
     defaults:
       run:
         working-directory: backend
+
     env:
       NODE_ENV: test
       DATABASE_URL: postgresql://postgres:ci-placeholder-only@localhost:5432/job_scheduler?schema=public
       JWT_SECRET: ci-only-placeholder-secret-at-least-32-characters
       REDIS_ENABLED: "false"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,7 +40,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
+          cache: npm
           cache-dependency-path: backend/package-lock.json
 
       - name: Install backend dependencies
@@ -54,12 +61,18 @@ jobs:
       - name: Run backend unit tests
         run: npm test
 
+
+  # ==========================================
+  # FRONTEND VALIDATION
+  # ==========================================
   frontend:
     name: Frontend (Typecheck & Build)
     runs-on: ubuntu-latest
+
     defaults:
       run:
         working-directory: frontend
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,7 +81,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
@@ -80,10 +93,16 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+
+  # ==========================================
+  # DOCKER BUILD VALIDATION
+  # ==========================================
   docker-build-validation:
     name: Docker Image Build Validation
     runs-on: ubuntu-latest
+
     needs: [backend, frontend]
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -111,20 +130,97 @@ jobs:
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
 
+
+  # ==========================================
+  # KUBERNETES MANIFEST VALIDATION
+  # ==========================================
   k8s-validation:
     name: Kubernetes Manifest Validation
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Verify Kubernetes directory exists
+      - name: Check Kubernetes manifests directory
+        run: |
+          if [ ! -d "k8s" ]; then
+            echo "ERROR: k8s directory not found in repository root"
+            echo "Available directories:"
+            ls -la
+            exit 1
+          fi
+
+          if [ ! -f "k8s/kustomization.yaml" ] && [ ! -f "k8s/kustomization.yml" ] && [ ! -f "k8s/Kustomization" ]; then
+            echo "ERROR: Kustomization file not found inside k8s/"
+            ls -la k8s/
+            exit 1
+          fi
+
+          echo "Kubernetes directory and Kustomization file found."
+
+      # Install kubectl
       - name: Set up kubectl
         uses: azure/setup-kubectl@v4
 
-      - name: Validate Kustomize build and manifest schema (offline dry-run)
+      # Build Kubernetes manifests without requiring a cluster
+      - name: Build Kubernetes manifests
         run: |
+          set -e
+
+          echo "Building Kubernetes manifests..."
+
           kubectl kustomize k8s/ > /tmp/k8s-rendered.yaml
+
+          if [ ! -s /tmp/k8s-rendered.yaml ]; then
+            echo "ERROR: Rendered Kubernetes manifest is empty"
+            exit 1
+          fi
+
+          echo "Kubernetes manifests rendered successfully."
+
+      # Check required Kubernetes resources
+      - name: Check required Kubernetes resources
+        run: |
+          set -e
+
+          echo "Checking required Kubernetes resources..."
+
           grep -q "kind: Namespace" /tmp/k8s-rendered.yaml
           grep -q "kind: Deployment" /tmp/k8s-rendered.yaml
+          grep -q "kind: Service" /tmp/k8s-rendered.yaml
           grep -q "kind: HorizontalPodAutoscaler" /tmp/k8s-rendered.yaml
-          kubectl apply --dry-run=client --validate=false -f /tmp/k8s-rendered.yaml
+          grep -q "kind: PersistentVolumeClaim" /tmp/k8s-rendered.yaml
+
+          echo "All required Kubernetes resource kinds found."
+
+      # Install Kubeconform
+      - name: Install Kubeconform
+        run: |
+          set -e
+
+          curl -fsSL \
+            https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            -o /tmp/kubeconform.tar.gz
+
+          tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
+
+          sudo install /tmp/kubeconform /usr/local/bin/kubeconform
+
+          kubeconform -v
+
+      # Validate Kubernetes schemas offline from any cluster
+      - name: Validate Kubernetes manifest schemas
+        run: |
+          set -e
+
+          echo "Validating Kubernetes manifest schemas..."
+
+          kubeconform \
+            -strict \
+            -summary \
+            -kubernetes-version 1.30.0 \
+            /tmp/k8s-rendered.yaml
+
+          echo "Kubernetes manifest schema validation successful."
